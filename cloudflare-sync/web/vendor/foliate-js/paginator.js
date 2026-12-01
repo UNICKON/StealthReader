@@ -256,8 +256,9 @@ class View {
     }
     async load(src, afterLoad, beforeRender) {
         if (typeof src !== 'string') throw new Error(`${src} is not string`)
-        return new Promise(resolve => {
+        return new Promise((resolve, reject) => {
             this.#iframe.addEventListener('load', () => {
+                try {
                 const doc = this.document
                 afterLoad?.(doc)
 
@@ -282,6 +283,7 @@ class View {
                 doc.fonts.ready.then(() => this.expand())
 
                 resolve()
+                } catch (error) { reject(error) }
             }, { once: true })
             this.#iframe.src = src
         })
@@ -438,6 +440,10 @@ export class Paginator extends HTMLElement {
     #header
     #footer
     #view
+    // StealthReader: keep the active chapter and its neighbors in one scroll surface.
+    #views = new Map()
+    #loading = new Map()
+    #epoch = 0
     #vertical = false
     #rtl = false
     #margin = 0
@@ -510,6 +516,7 @@ export class Paginator extends HTMLElement {
             grid-row: 1 / -1;
         }
         #container {
+            position: relative;
             grid-column: 2 / 5;
             grid-row: 2;
             overflow: hidden;
@@ -518,7 +525,10 @@ export class Paginator extends HTMLElement {
             grid-column: 1 / -1;
             grid-row: 1 / -1;
             overflow: auto;
+            scrollbar-width: none;
+            overflow-anchor: none;
         }
+        #container::-webkit-scrollbar { display: none; width: 0; height: 0; }
         #header {
             grid-column: 3 / 4;
             grid-row: 1;
@@ -565,6 +575,7 @@ export class Paginator extends HTMLElement {
         // 本地补丁（StealthReader）：记下最后一次真实滚动位置。内容撑开（#expand 改内层尺寸）时
         // 浏览器会把滚动位置夹回去，撑开之后要拿它把位置放回来，否则翻过去的一页会被弹回上一页。
         this.#container.addEventListener('scroll', () => {
+            this.#selectScrolledView()
             this.#lastOffset = this.start
             this.dispatchEvent(new Event('scroll'))
         })
@@ -639,7 +650,11 @@ export class Paginator extends HTMLElement {
     attributeChangedCallback(name, _, value) {
         switch (name) {
             case 'flow':
+                this.#epoch++
+                this.#loading.clear()
+                this.#pruneViews(true)
                 this.render()
+                this.#fillNeighbors()
                 break
             case 'gap':
             case 'margin':
@@ -675,6 +690,15 @@ export class Paginator extends HTMLElement {
         })
     }
     #createView() {
+        this.#epoch++
+        this.#loading.clear()
+        for (const [index, view] of this.#views) {
+            if (view === this.#view) continue
+            view.destroy()
+            view.element.remove()
+            this.sections[index]?.unload?.()
+        }
+        this.#views.clear()
         if (this.#view) {
             this.#view.destroy()
             this.#container.removeChild(this.#view.element)
@@ -685,13 +709,109 @@ export class Paginator extends HTMLElement {
             // 上游是拿 #anchor 重新定位，而 #anchor 常常还停在上一页的范围，
             // 于是刚翻过去的一页会被弹回来（手机上的手感就是翻页乱跳）。
             onExpand: () => {
+                if (this.continuous) { this.#restoreScrolledOffset(); return }
                 const want = this.#lastOffset
                 if (!Number.isFinite(want) || Math.abs(this.start - want) <= 2) return
                 try { this.#scrollTo(want, 'page') } catch (e) { /* 还没有 view */ }
             },
         })
         this.#container.append(this.#view.element)
+        this.#view.element.dataset.sectionIndex = this.#index
+        this.#views.set(this.#index, this.#view)
         return this.#view
+    }
+    get continuous() { return this.scrolled && !this.#vertical }
+    #viewOffset(view = this.#view) {
+        return this.continuous && view ? view.element.offsetTop : 0
+    }
+    #restoreScrolledOffset() {
+        if (!this.#view || !this.continuous) return
+        const top = this.#viewOffset() + Math.max(0, this.#lastOffset)
+        if (Math.abs(this.#container.scrollTop - top) > 1) this.#container.scrollTop = top
+    }
+    #selectScrolledView() {
+        if (!this.continuous || !this.#view) return
+        const top = this.#container.scrollTop + this.#margin + 1
+        let active = null
+        for (const [index, view] of this.#views) {
+            if (view.element.offsetTop <= top && (!active || index > active[0])) active = [index, view]
+        }
+        if (!active || active[0] === this.#index) return
+        ;[this.#index, this.#view] = active
+        this.#lastOffset = this.start
+        this.#afterScroll('scroll')
+        this.#fillNeighbors()
+    }
+    #pruneViews(all = false) {
+        const keep = new Set([this.#index, this.#adjacentIndex(-1), this.#adjacentIndex(1)])
+        const offset = this.#lastOffset
+        for (const [index, view] of this.#views) {
+            if (view === this.#view || (!all && keep.has(index))) continue
+            view.destroy()
+            view.element.remove()
+            this.#views.delete(index)
+            this.sections[index]?.unload?.()
+        }
+        this.#lastOffset = offset
+        this.#restoreScrolledOffset()
+    }
+    #fillNeighbors() {
+        if (!this.continuous || !this.#view) return
+        this.#pruneViews()
+        for (const index of [this.#adjacentIndex(-1), this.#adjacentIndex(1)]) {
+            if (index == null || this.#views.has(index) || this.#loading.has(index)) continue
+            const epoch = this.#epoch
+            const loading = this.#loadNeighbor(index, epoch)
+                .catch(error => console.warn('Chapter prefetch failed', index, error))
+                .finally(() => { if (this.#loading.get(index) === loading) this.#loading.delete(index) })
+            this.#loading.set(index, loading)
+        }
+    }
+    async #loadNeighbor(index, epoch) {
+        const src = await this.sections[index].load()
+        if (epoch !== this.#epoch || !this.continuous) return
+        const view = new View({ container: this, onExpand: () => {
+            if (this.#views.get(index) === view) this.#restoreScrolledOffset()
+        } })
+        // Render offscreen first: inserting a half-sized iframe above the reader would jump.
+        Object.assign(view.element.style, { position: 'absolute', visibility: 'hidden', top: '0' })
+        view.element.dataset.sectionIndex = index
+        const next = [...this.#container.children].find(el => Number(el.dataset.sectionIndex) > index)
+        // Moving an already loaded iframe reloads it in Safari and drops all event handlers.
+        this.#container.insertBefore(view.element, next ?? null)
+        try {
+            await view.load(src, doc => {
+                const before = doc.createElement('style'), after = doc.createElement('style')
+                doc.head.prepend(before)
+                doc.head.append(after)
+                this.#styleMap.set(doc, [before, after])
+                this.#applyDocumentStyles(doc)
+                this.dispatchEvent(new CustomEvent('load', { detail: { doc, index } }))
+            }, info => {
+                if (info.vertical) throw new Error('Vertical chapter uses individual navigation')
+                return this.#beforeRender(info)
+            })
+            if (epoch !== this.#epoch || !this.continuous ||
+                ![this.#adjacentIndex(-1), this.#adjacentIndex(1)].includes(index)) {
+                view.destroy(); view.element.remove(); return
+            }
+            const offset = this.start
+            Object.assign(view.element.style, { position: 'relative', visibility: '', top: '' })
+            this.#views.set(index, view)
+            this.#lastOffset = offset
+            this.#restoreScrolledOffset()
+            this.dispatchEvent(new CustomEvent('create-overlayer', { detail: {
+                doc: view.document, index, attach: overlayer => view.overlayer = overlayer,
+            } }))
+        } catch (error) { view.destroy(); view.element.remove(); throw error }
+    }
+    scrollContinuous(distance) {
+        if (!this.continuous) return false
+        const before = this.#container.scrollTop
+        this.#container.scrollTop += distance
+        this.#selectScrolledView()
+        this.#lastOffset = this.start
+        return Math.abs(before - this.#container.scrollTop) > 0.5
     }
     #beforeRender({ vertical, rtl, background }) {
         this.#vertical = vertical
@@ -743,7 +863,8 @@ export class Paginator extends HTMLElement {
             this.#header.replaceChildren()
             this.#footer.replaceChildren()
 
-            return { flow, margin, gap, columnWidth }
+            this.#margin = this.continuous ? 0 : margin
+            return { flow, margin: this.#margin, gap, columnWidth }
         }
 
         const divisor = Math.min(maxColumnCount, Math.ceil(size / maxInlineSize))
@@ -776,6 +897,11 @@ export class Paginator extends HTMLElement {
             rtl: this.#rtl,
         }))
         this.#scrollToAnchor(this.#anchor)
+        if (this.continuous) {
+            for (const view of this.#views.values()) if (view !== this.#view)
+                view.render(this.#beforeRender({ vertical: false, rtl: this.#rtl }))
+            this.#fillNeighbors()
+        }
     }
     get scrolled() {
         return this.getAttribute('flow') === 'scrolled'
@@ -797,7 +923,7 @@ export class Paginator extends HTMLElement {
         return this.#view.element.getBoundingClientRect()[this.sideProp]
     }
     get start() {
-        return Math.abs(this.#container[this.scrollProp])
+        return Math.max(0, Math.abs(this.#container[this.scrollProp]) - this.#viewOffset())
     }
     get end() {
         return this.start + this.size
@@ -820,6 +946,7 @@ export class Paginator extends HTMLElement {
             element[scrollProp] + delta))
     }
     snap(vx, vy) {
+        if (this.continuous) return
         // 本地补丁（StealthReader）：分页模式下 #scrollBounds 从来不会被赋值，
         // 而 #onTouchEnd 在手机上每次点一下都会调到这里 → 解构 undefined 抛 TypeError。
         // 分页模式本来就没有"滚到哪一页附近"这回事，直接返回。
@@ -961,6 +1088,7 @@ export class Paginator extends HTMLElement {
         // 只有最底下那一条能叫出底栏。现在把点击照常抛上去，由外面决定叫/收。
         if (!state.link && Math.abs(dx) < TAP_SLOP && Math.abs(dy) < TAP_SLOP)
             return this.#tapAt(state.cx, state.cy, false)
+        if (this.continuous && this.#views.size > 1) return
         if (Math.abs(dy) < 30 || Math.abs(dy) < Math.abs(dx) * 1.2) return
         const now = performance.now()
         if (now - this.#lastSectionTurn < 900) return
@@ -1005,6 +1133,7 @@ export class Paginator extends HTMLElement {
         return this.#scrollToPage(Math.floor(offset / this.size) + (this.#rtl ? -1 : 1), reason)
     }
     async #scrollTo(offset, reason, smooth) {
+        offset += this.#viewOffset()
         const element = this.#container
         const { scrollProp, size } = this
         if (element[scrollProp] === offset) {
@@ -1114,11 +1243,21 @@ export class Paginator extends HTMLElement {
         await this.scrollToAnchor((typeof anchor === 'function'
             ? anchor(this.#view.document) : anchor) ?? 0, select)
         if (hasFocus) this.focusView()
+        this.#lastOffset = this.start
+        this.#fillNeighbors()
     }
     #canGoToIndex(index) {
         return index >= 0 && index <= this.sections.length - 1
     }
     async #goTo({ index, anchor, select}) {
+        if (!this.#canGoToIndex(index)) return
+        const cached = this.continuous && this.#views.get(index)
+        if (cached) {
+            this.#index = index
+            this.#view = cached
+            await this.#display({ index, anchor, select })
+            return
+        }
         if (index === this.#index) await this.#display({ index, anchor, select })
         else {
             const oldIndex = this.#index
@@ -1143,6 +1282,7 @@ export class Paginator extends HTMLElement {
     }
     #scrollPrev(distance) {
         if (!this.#view) return true
+        if (this.continuous && this.scrollContinuous(-(distance ?? this.size))) return false
         if (this.scrolled) {
             if (this.start > 0) return this.#scrollTo(
                 Math.max(0, this.start - (distance ?? this.size)), null, true)
@@ -1154,6 +1294,7 @@ export class Paginator extends HTMLElement {
     }
     #scrollNext(distance) {
         if (!this.#view) return true
+        if (this.continuous && this.scrollContinuous(distance ?? this.size)) return false
         if (this.scrolled) {
             if (this.viewSize - this.end > 2) return this.#scrollTo(
                 Math.min(this.viewSize, distance ? this.start + distance : this.end), null, true)
@@ -1207,6 +1348,9 @@ export class Paginator extends HTMLElement {
         return this.goTo({ index })
     }
     getContents() {
+        if (this.continuous && this.#view) return [...this.#views]
+            .sort(([a], [b]) => a === this.#index ? -1 : b === this.#index ? 1 : a - b)
+            .map(([index, view]) => ({ index, doc: view.document, overlayer: view.overlayer }))
         if (this.#view) return [{
             index: this.#index,
             overlayer: this.#view.overlayer,
@@ -1216,7 +1360,11 @@ export class Paginator extends HTMLElement {
     }
     setStyles(styles) {
         this.#styles = styles
-        const $$styles = this.#styleMap.get(this.#view?.document)
+        for (const view of this.#views.values()) this.#applyDocumentStyles(view.document)
+    }
+    #applyDocumentStyles(doc) {
+        const styles = this.#styles
+        const $$styles = this.#styleMap.get(doc)
         if (!$$styles) return
         const [$beforeStyle, $style] = $$styles
         if (Array.isArray(styles)) {
@@ -1227,17 +1375,24 @@ export class Paginator extends HTMLElement {
 
         // NOTE: needs `requestAnimationFrame` in Chromium
         requestAnimationFrame(() =>
-            this.#background.style.background = getBackground(this.#view.document))
+            { if (this.#view) this.#background.style.background = getBackground(this.#view.document) })
 
         // needed because the resize observer doesn't work in Firefox
-        this.#view?.document?.fonts?.ready?.then(() => this.#view.expand())
+        doc?.fonts?.ready?.then(() => {
+            for (const view of this.#views.values()) if (view.document === doc) view.expand()
+        })
     }
     focusView() {
         this.#view.document.defaultView.focus()
     }
     destroy() {
-        this.#observer.unobserve(this)
-        this.#view.destroy()
+        this.#epoch++
+        this.#observer.disconnect()
+        for (const [index, view] of this.#views) {
+            view.destroy()
+            this.sections[index]?.unload?.()
+        }
+        this.#views.clear()
         this.#view = null
         this.sections[this.#index]?.unload?.()
         this.#mediaQuery.removeEventListener('change', this.#mediaQueryListener)

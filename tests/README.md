@@ -1,5 +1,11 @@
 # 探针（社区统一流的验收）
 
+`python tests/probe_desktop_panels.py` 使用合成数据和真实 Qt 窗口，验证长书名下统计窗口缩放、原生缩放边框/最大化、目录按视口位置高亮居中、实时跟随、重开定位及空目录边界；不读写真人书籍和配置。
+
+本轮新增：`node cloudflare-sync/tests/web_sync_selftest.mjs` 验证网页进度持久化、冲突重试、上传中继续阅读、会话快照和统计增量；`python tests/probe_font_weight.py` 验证桌面字重预览、取消恢复及正文字符格式。两者均不连接线上同步服务。
+
+`python tests/probe_reader_interactions.py` 用自建 EPUB 和真实手机视口浏览器验证连续章节、缓存上限、面板点击关闭、目录高亮居中和切换版式；`python tests/probe_panel_wheel.py` 在 Windows 上验证浮层的滚轮放行。同步自测还覆盖 5 分钟合并上传、空闲不请求与失败退避。
+
 这一批功能的验收不是"我觉得能跑"，而是三个能重跑的探针。改动社区那一层之后，
 至少把前两个跑一遍——它们是零网络的，几秒钟出结果，不碰网络也不碰书架。
 

@@ -372,6 +372,7 @@ def migrate_font_unit(file_config, merged):
 DEFAULT_CONFIG = {
     "opacity": 0.9,
     "font_size": BOOK_FONT_PX_DEFAULT,      # 像素
+    "font_weight": QFont.Normal,
     "font_unit": "px",                       # 迁移标记：老配置（磅）没有这一项
     "font_family": "Microsoft YaHei",
     "line_spacing": LINE_SPACING_DEFAULT,
@@ -1301,6 +1302,8 @@ def _tb_api():
         lib.GetClassNameW.restype = ctypes.c_int
         lib.GetParent.argtypes = [ctypes.c_void_p]
         lib.GetParent.restype = ctypes.c_void_p
+        lib.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        lib.GetAncestor.restype = ctypes.c_void_p
         _tb_user32 = lib
     return _tb_user32
 
@@ -2066,6 +2069,12 @@ class GlobalInputHook:
             if n_code >= 0 and self.owner.peek_mode:
                 message = int(w_param)
                 if message == WM_MOUSEWHEEL:
+                    info = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                    if (getattr(self.owner, "is_popup_open", False)
+                            or getattr(self.owner, "is_settings_open", False)
+                            or getattr(self.owner, "peek_menu_open", False)
+                            or getattr(self.owner, "peek_wheel_over_panel", lambda x, y: False)(info.pt.x, info.pt.y)):
+                        return _user32.CallNextHookEx(None, n_code, w_param, l_param)
                     if not getattr(self.owner, "peek_wheel_captured", True):
                         # 偷瞄里按过 q（暂放滚轮）：这一下还给系统，底下应用照常滚
                         return _user32.CallNextHookEx(None, n_code, w_param, l_param)
@@ -3089,6 +3098,10 @@ class ReadingStatsDialog(QDialog):
         keep_above_page(self)           # 不然统计页会被正文页盖住（使用者报过）
         self.setStyleSheet(STATS_STYLESHEET)
         self.setWindowTitle("📊 阅读统计")
+        self.setWindowFlag(Qt.MSWindowsFixedSizeDialogHint, False)
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.setSizeGripEnabled(True)
+        self.setMinimumSize(680, 460)
         self.resize(900, 660)
         self._build()
         self.refresh()
@@ -3122,8 +3135,16 @@ class ReadingStatsDialog(QDialog):
         titles = QVBoxLayout()
         titles.setSpacing(2)
         self.title_label = QLabel("")
+        self.title_label.setWordWrap(True)
+        self.title_label.setMaximumHeight(52)
+        self.title_label.setMinimumWidth(0)
+        self.title_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.title_label.setStyleSheet("color:#f2f2f2; font-size:19px; font-weight:600;")
         self.sub_label = QLabel("")
+        self.sub_label.setWordWrap(True)
+        self.sub_label.setMaximumHeight(36)
+        self.sub_label.setMinimumWidth(0)
+        self.sub_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.sub_label.setStyleSheet("color:#9a9a9a; font-size:12px;")
         titles.addWidget(self.title_label)
         titles.addWidget(self.sub_label)
@@ -3283,6 +3304,7 @@ class ReadingStatsDialog(QDialog):
                 os.path.basename(self.book.get("path") or ""))[0]
             self.setWindowTitle("📊 %s · 阅读统计" % title)
             self.title_label.setText(title)
+            self.title_label.setToolTip(title)
             self.sub_label.setText("%s · 这本书累计 %s（%d 天）· 连续 %d 天" % (
                 st["label"], reading_stats.fmt_duration(view["sec"]),
                 view["active_days"], view["streak"]))
@@ -3486,6 +3508,7 @@ class ReadingMarksDialog(QDialog):
         layout = QVBoxLayout()
         self.tabs = QTabWidget()
         self.toc_list = self._make_list()
+        self.toc_list.setStyleSheet("QListWidget::item:selected { background:#3d5945; color:#f1fff4; }")
         self.bookmark_list = self._make_list()
         self.highlight_list = self._make_list()
         self.tabs.addTab(self.toc_list, "目录")
@@ -3503,7 +3526,64 @@ class ReadingMarksDialog(QDialog):
         bottom.addWidget(hint)
         layout.addLayout(bottom)
         self.setLayout(layout)
+        self._current_toc_row = -1
+        self._toc_center_timer = QTimer(self)
+        self._toc_center_timer.setSingleShot(True)
+        self._toc_center_timer.timeout.connect(lambda: self.sync_current_chapter(center=True))
+        self._toc_follow_timer = QTimer(self)
+        self._toc_follow_timer.setInterval(400)
+        self._toc_follow_timer.timeout.connect(self.sync_current_chapter)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._toc_center_timer.start(0)    # 列表有了实际高度，居中才准确
+        self._toc_follow_timer.start()
+
+    def hideEvent(self, event):
+        self._toc_center_timer.stop()
+        self._toc_follow_timer.stop()
+        super().hideEvent(event)
+
+    def _on_tab_changed(self, index):
+        if index == 0:
+            self.sync_current_chapter(center=True)
+
+    def sync_current_chapter(self, center=False):
+        position = max(0, int(self.win.current_top_offset()))
+        row, best_offset = -1, -1
+        for i in range(self.toc_list.count()):
+            data = self.toc_list.item(i).data(Qt.UserRole)
+            if data and data[0] == "jump" and best_offset <= data[1] <= position:
+                row, best_offset = i, data[1]
+        if row != self._current_toc_row:
+            if self._current_toc_row >= 0:
+                old = self.toc_list.item(self._current_toc_row)
+                if old is not None:
+                    font = old.font()
+                    font.setBold(False)
+                    old.setFont(font)
+                    old.setData(Qt.ForegroundRole, None)
+                    old.setData(Qt.BackgroundRole, None)
+                    old.setData(Qt.UserRole + 3, False)
+            self._current_toc_row = row
+            if row >= 0:
+                current = self.toc_list.item(row)
+                font = current.font()
+                font.setBold(True)
+                current.setFont(font)
+                current.setForeground(QColor("#9fd4ac"))
+                current.setBackground(QColor("#2e4333"))
+                current.setData(Qt.UserRole + 3, True)
+                self.toc_list.setCurrentItem(current)
+            else:
+                self.toc_list.clearSelection()
+                self.toc_list.setCurrentRow(-1)
+        if center and row >= 0 and self.tabs.currentIndex() == 0:
+            current = self.toc_list.item(row)
+            self.toc_list.setCurrentItem(current)
+            self.toc_list.scrollToItem(current, QListWidget.PositionAtCenter)
 
     def _make_list(self):
         lst = QListWidget()
@@ -3516,6 +3596,7 @@ class ReadingMarksDialog(QDialog):
 
     def refresh(self):
         self.toc_list.clear()
+        self._current_toc_row = -1
         for entry in (self.win.local_chapters or []):
             title, offset = entry[0], entry[1]
             level = int(entry[2]) if len(entry) > 2 else 1
@@ -3528,6 +3609,7 @@ class ReadingMarksDialog(QDialog):
             self.toc_list.addItem(item)
         if self.toc_list.count() == 0:
             self.toc_list.addItem(QListWidgetItem("（这本书没有章节目录，txt 常见）"))
+        self.sync_current_chapter(center=self.isVisible())
 
         self.bookmark_list.clear()
         for bm in self.win.bookmarks_for_book():
@@ -3602,7 +3684,7 @@ class SettingsDialog(QDialog):
         # 排版是"拖动即预览"：先把原值记下来，点取消要能退回去，否则取消等于偷偷保存
         self.original_typography = {
             key: self.config.get(key) for key in
-            ("font_size", "font_family", "line_spacing", "paragraph_spacing",
+            ("font_size", "font_family", "font_weight", "line_spacing", "paragraph_spacing",
              "page_margin_chars", "first_line_indent", "paragraph_indent",
              "feed_font_size", "feed_font_family", "feed_type_scheme")
             # 注意 **不包含 arrow_scroll_lines**（滚动行数）：它不是"排版预览"，
@@ -3747,6 +3829,16 @@ class SettingsDialog(QDialog):
         self.font_combo.setCurrentFont(QFont(self.config.get("font_family", "Microsoft YaHei")))
         self.font_combo.currentFontChanged.connect(self.on_font_change)
         self.add_row(lay, "字体", self.font_combo)
+
+        self.weight_combo = QComboBox()
+        for label, weight in (("常规", QFont.Normal), ("中等", QFont.Medium),
+                              ("半粗", QFont.DemiBold), ("粗体", QFont.Bold)):
+            self.weight_combo.addItem(label, weight)
+        index = self.weight_combo.findData(self.config.get("font_weight", QFont.Normal))
+        self.weight_combo.setCurrentIndex(max(0, index))
+        self.weight_combo.currentIndexChanged.connect(self.on_font_change)
+        self.add_row(lay, "字重", self.weight_combo,
+                     "细笔画发虚时可选中等或半粗，立即预览；字体需包含对应字重。")
 
         lay = self.new_card(col, "排版")
         self.spacing_spin = QSpinBox()
@@ -4264,6 +4356,7 @@ class SettingsDialog(QDialog):
         结果就是"改了字号没反应，翻一页才变"。现在和行距/页边距一样即时生效并落盘。"""
         self.config["font_size"] = self.font_spin.value()
         self.config["font_family"] = self.font_combo.currentFont().family()
+        self.config["font_weight"] = self.weight_combo.currentData()
         if self.main_window:
             self.main_window.apply_style()
             self.main_window.save_config()
@@ -4386,6 +4479,7 @@ class SettingsDialog(QDialog):
     def accept(self):
         self.config["font_size"] = self.font_spin.value()
         self.config["font_family"] = self.font_combo.currentFont().family()
+        self.config["font_weight"] = self.weight_combo.currentData()
         self.config["line_spacing"] = self.spacing_spin.value()
         self.config["paragraph_spacing"] = self.para_spin.value()
         self.config["page_margin_chars"] = self.margin_spin.value()
@@ -4946,6 +5040,7 @@ class StealthReader(QWidget):
         """阅读页该用的字体：**只看配置**，不看控件此刻是什么（那可能刚被别的页换过）。"""
         font = QFont(resolve_font_family(self.config.get("font_family", "Microsoft YaHei")))
         font.setPixelSize(self.book_font_px())
+        font.setWeight(clamp_config_int(self.config, "font_weight", QFont.Normal, 0, 99))
         return font
 
     def _pin_book_font(self, tag=""):
@@ -4969,6 +5064,7 @@ class StealthReader(QWidget):
         fmt = QTextCharFormat()
         fmt.setFontFamily(font.family())
         fmt.setFontPointSize(self._pt_for_px(self.book_font_px()))
+        fmt.setFontWeight(font.weight())
         cur.mergeCharFormat(fmt)          # 合并：只改字体，别的字符属性（划线颜色之类）不动
         self.text_edit.moveCursor(QTextCursor.Start)
         if tag and (had_ctrl != want or had_doc != want):
@@ -6495,6 +6591,14 @@ class StealthReader(QWidget):
         self.text_edit.set_pinned_cursor(want)
 
     def eventFilter(self, source, event):
+        if isinstance(source, QDialog):
+            handles = set(getattr(self, "_wheel_panel_handles", ()))
+            if event.type() == QEvent.Show:
+                handles.add(int(source.winId()))
+            elif event.type() in (QEvent.Hide, QEvent.DeferredDelete):
+                handles.discard(int(source.winId()))
+            self._wheel_panel_handles = tuple(handles)
+            return super().eventFilter(source, event)
         # 划选 / 单击划线 / 中键拖窗口都在 viewport 上收（滚轮那个坑：事件不发往 text_edit 本身）
         if source is self.text_edit.viewport():
             if event.type() == QEvent.MouseMove:
@@ -6994,6 +7098,19 @@ class StealthReader(QWidget):
             return False
         left, top, right, bottom = rect
         return left <= int(x) < right and top <= int(y) < bottom
+
+    def peek_wheel_over_panel(self, x, y):
+        """钩子只查 Win32 命中窗口；统计/目录面板上的滚轮归它们自身。"""
+        handles = getattr(self, "_wheel_panel_handles", ())
+        if not handles:
+            return False
+        try:
+            api = _tb_api()
+            hit = api.WindowFromPoint(_POINT(int(x), int(y)))
+            root = api.GetAncestor(ctypes.c_void_p(hit), 2) if hit else 0
+            return int(root or 0) in handles
+        except Exception:
+            return False
 
     def show_peek_menu(self, x, y):
         """偷瞄里在窗口上按右键：弹右键菜单，**不退出偷瞄**。
@@ -10661,6 +10778,7 @@ class StealthReader(QWidget):
         font_family = resolve_font_family(self.config.get('font_family', 'Microsoft YaHei'))
         font = QFont(font_family)
         font.setPixelSize(self.book_font_px())      # 字号是像素，和社区页同一套单位
+        font.setWeight(clamp_config_int(self.config, "font_weight", QFont.Normal, 0, 99))
 
         self.text_edit.setFont(font)
         # 文档默认字体跟着一起钉：社区页/卡片页会把它换掉，而书页重排时"没写内联字体的那些块"
@@ -11217,6 +11335,7 @@ class StealthReader(QWidget):
             self.is_popup_open = True
             try:
                 dialog = ReadingMarksDialog(self, initial_tab)
+                dialog.installEventFilter(self)
                 if dialog.exec_() == QDialog.Accepted and dialog.jump_offset is not None:
                     self.jump_to_offset(dialog.jump_offset)
                 dialog.deleteLater()
@@ -11224,6 +11343,7 @@ class StealthReader(QWidget):
                 self.is_popup_open = False
             return None
         dialog = ReadingMarksDialog(self, initial_tab)
+        dialog.installEventFilter(self)
         self._forget_marks_dialog()
         dialog.setAttribute(Qt.WA_ShowWithoutActivating)
         dialog.finished.connect(self._on_marks_finished)
@@ -11746,6 +11866,7 @@ class StealthReader(QWidget):
         if old is not None and not self._panel_alive(old):
             self._drop_dialog(old)      # 关掉后残留 / 已经删掉的旧统计窗，别攒着
         dlg = ReadingStatsDialog(self, book=book)
+        dlg.installEventFilter(self)
         self.stats_dialog = dlg        # 留个引用，别让 Python 把它回收了
         if not activate:
             # 偷瞄里唤起：不抢焦点，不然"不打破 ce 状态"就破在 show 这一下

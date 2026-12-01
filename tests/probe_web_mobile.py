@@ -57,7 +57,7 @@ READ = """JSON.stringify((() => {
   const root = (window.__shadows || []).find(s => s.host === v) || null;
   const r = v.renderer;
   const docs = window.__docs();
-  const d = docs[0] || null;
+  const d = r?.getContents()?.[0]?.doc || docs[0] || null;
   const p = d && (d.querySelector('p') || d.body);
   return {
     docs: docs.length,
@@ -429,6 +429,16 @@ def main():
               s3["text"] != text_before and (s3["chars"] > 0), "%s vs %s" % (text_before, s3["text"]))
         # 滚动模式下点一下正文：以前这条分支直接 return，点哪儿都没反应，
         # 只有最底下那一条能叫出底栏。
+        # 连续章节保留原生惯性，先等它停稳再比较点击前后的位置。
+        settled = 0
+        previous = view(cdp)["start"]
+        for _ in range(40):
+            time.sleep(0.1)
+            current = view(cdp)["start"]
+            settled = settled + 1 if current == previous else 0
+            previous = current
+            if settled >= 3:
+                break
         cdp.js("document.body.classList.add('bare'); 1")
         s_tap = view(cdp)
         tap(cdp, W // 2, int(H * 0.45))

@@ -80,7 +80,19 @@ const S = {
   flow: 'paginated', cols: 1,          // 版式：翻页/滚动、单栏/双栏（存在本机）
   index: null, anchors: null, sf: null, // 桌面端偏移表 / 每节的起始字偏移 / 每节在全书的占比
   progressEtag: '', progressBooks: {}, // 关页面那一下只发一个 PUT，得先记着上次的 rev 和其他书
-  syncEveryMs: 15 * 60 * 1000,         // 开着页面时每 15 分钟同步一次；关页面再同步一次
+  syncEveryMs: 5 * 60 * 1000,         // 免费额度：本机勤保存，云端合并上传
+}
+
+const PROGRESS_KEY = 'sr.pendingprogress.v1'
+let pendingProgress = {}
+try { pendingProgress = JSON.parse(localStorage.getItem(PROGRESS_KEY) || '{}') || {} } catch (e) {}
+function saveProgressQueue() {
+  try { localStorage.setItem(PROGRESS_KEY, JSON.stringify(pendingProgress)) } catch (e) {}
+}
+function rememberProgress() {
+  if (!S.book) return
+  pendingProgress[S.book.uid] = rowFor(S.pos, S.total)
+  saveProgressQueue()
 }
 
 /* ── 网络 ─────────────────────────────────────────────── */
@@ -124,9 +136,10 @@ async function enterApp() {
   loadFontCSS()                    // 自带的宋/楷/圆，不等它——拿不到就先用系统字体顶上
   await loadShelf()
   S.entered = true
+  pushProgress().catch(() => {})
   show('shelf-pane')
   // 上次没推上去的统计（断网 / 关页面被掐）：进来先补推一次
-  if (STAT.pending.length) flushStats(false).catch(() => {})
+  if (STAT.pending.length) flushStats(false).then(loadStatsLine).catch(() => {})
 }
 
 /* 只在 https 下登录：登录下发的 Cookie 带 Secure，浏览器在 http 页面上会直接丢掉它，
@@ -201,6 +214,10 @@ function show(which) {
 async function loadShelf() {
   const got = await getJSON('/v1/shelf')
   S.books = (got && got.body && got.body.books) || []
+  for (const book of S.books) {
+    const pending = pendingProgress[book.uid]
+    if (pending && Number(pending.at) > Number(book.at || 0)) Object.assign(book, pending)
+  }
   const list = $('#books')
   list.textContent = ''
   $('#shelf-meta').textContent = `${S.books.length} 本`
@@ -232,16 +249,20 @@ async function loadShelf() {
  *  两本叠在一起，看得见的是先打开的那本。换元素 = 旧的连 shadow 树一起丢掉，内存也还回去。 */
 function freshView() {
   const old = $('#view')
+  if (old?.renderer) old.close()       // 停掉旧书的观察器和预载任务
   const el = document.createElement('foliate-view')
   el.id = 'view'
   if (old && old.parentNode) old.parentNode.replaceChild(el, old)
   else $('#view-wrap').appendChild(el)
+  for (let i = SHADOWS.length - 1; i >= 0; i--)
+    if (!SHADOWS[i].host.isConnected) SHADOWS.splice(i, 1)
   bindView(el)
   S.view = el
   return el
 }
 
 async function openBook(book) {
+  S.opening = true
   show('reader-pane')
   $('#pos').textContent = '打开中…'
   const view = freshView()
@@ -252,6 +273,8 @@ async function openBook(book) {
   S.anchors = null                     // 每节的起始字偏移（拿到偏移表再说）
   S.sf = null                          // 每节在全书的占比（open 之后才有）
   S.dirty = false
+  S.progressEtag = ''
+  S.progressBooks = {}
 
   // 桌面端抽全文时算的章节表：拿到就能按"第几个字"精确定位，也能把 total 校准成桌面端那套
   try {
@@ -268,6 +291,7 @@ async function openBook(book) {
   try {
     await view.open(`/v1/blob/${book.sha}`)
   } catch (e) {
+    S.opening = false
     $('#pos').textContent = '—'
     toast('这本书打不开：' + (e.message || e))
     return
@@ -277,7 +301,6 @@ async function openBook(book) {
   applyStyles()
   applyLayout()
   barsShow(3200)                      // 刚打开时让人看见底栏，之后自己收起来
-  statOpen(book, S.pos)               // 从这一本开始记阅读统计
   claimTab()                          // 这一页在读了，别让别的标签也记
 
   // 记一下进度文档的 rev 和别的书：关页面时只发一个 PUT，没工夫再 GET
@@ -307,6 +330,12 @@ async function openBook(book) {
     }
   } catch (e) { /* 老书架那个位置也能用，别因为这段打不开书 */ }
 
+  const pending = pendingProgress[book.uid]
+  if (pending && Number(pending.at) > Math.max(Number(book.at) || 0,
+      Number(S.progressBooks[book.uid]?.at) || 0)) {
+    S.pos = pending.pos
+  }
+
   // 偏移表 schema>=2 带 files（每个文件的起始字符偏移）：有了就能按"第几个字"精确落位，
   // 没有就只能按字节比例猜（同一本书能差 1%，十几页）。S.anchors=null 就是退回老路。
   S.anchors = buildCharAnchors(view.book, S.index)
@@ -328,6 +357,9 @@ async function openBook(book) {
       }
     }
   }
+  S.opening = false
+  statOpen(book, S.pos)               // 恢复定位不算阅读字数
+  paintPosition()
   renderTOC()
   if (!S.total) {
     $('#pos').textContent = '—'
@@ -467,20 +499,26 @@ async function goToFrac(frac) {
 /* ── 位置：字符偏移 ↔ 进度 ─────────────────────────────── */
 
 function onRelocate(e) {
+  if (S.opening || document.body.dataset.pane !== 'reader-pane') return
   const loc = (e && e.detail) || {}
+  markCurrentTOC(loc.tocItem)
   const frac = Number(loc.fraction) || 0
-  S.pos = posOfLoc(loc)                // 有锚点表就换算成"第几个字"，和桌面端同一个数
-  S.dirty = true
-  statMove(S.pos)                     // 统计只在本机攒着，跟"推不推"没关系
+  const pos = posOfLoc(loc)            // 有锚点表就换算成"第几个字"，和桌面端同一个数
+  if (pos !== S.pos) {
+    S.pos = pos
+    S.dirty = true
+    rememberProgress()                 // 先落盘，浏览器被系统杀掉也可补传
+    statMove(S.pos)
+  }
+  paintPosition(frac)
+  // 上传由定时器批量完成；位置在每次翻动时已落盘。
+}
+
+function paintPosition(frac = 0) {
   const pct = S.total ? Math.round((100 * S.pos) / S.total) : Math.round(frac * 100)
   $('#pos').textContent = S.total
     ? `${pct}%  ·  ${fmt(S.pos)} / ${fmt(S.total)} 字`
     : `${pct}%`
-  // 不做实时同步：这里只记"有改动"，等 15 分钟的定时器或者关页面时再推
-}
-
-function progressBody() {
-  return { v: 1, schema: 1, updated_at: ts(), device: DEVICE, books: {} }
 }
 
 function rowFor(pos, total, old = {}) {
@@ -496,76 +534,54 @@ function rowFor(pos, total, old = {}) {
   return row
 }
 
-// 只改"我正在读的这一行"，其他行原样带回去；If-Match 冲突就重来（最多 3 次）。
+// 上传本机待传的书，其他行原样带回去；If-Match 冲突就重来（最多 3 次）。
 // 桌面端的合并规则是 at 最新的一行赢，所以这样写和它合并出来的结果等价。
 // opt.keepalive：关页面/切后台那一下用。只发一个 PUT（GET 多半来不及），rev 用打开书时记的。
 async function pushProgress(force = false, opt = {}) {
-  if (!S.book || !(force || S.dirty)) return false
-  const pos = S.pos
-  const total = S.total
-
-  if (opt.keepalive && S.progressEtag) {
-    S.dirty = false
-    const books = { ...(S.progressBooks || {}) }
-    books[S.book.uid] = rowFor(pos, total, books[S.book.uid] || {})
-    const body = { v: 1, schema: 1, updated_at: ts(), device: DEVICE, books }
-    const put = await req('/v1/state/progress', {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json', 'if-match': S.progressEtag },
-      body: JSON.stringify(body),
-      keepalive: true,
-    }).catch(() => null)
-    if (put && put.ok) {
-      S.progressBooks = books
-      S.progressEtag = put.headers.get('etag') || S.progressEtag
-      return true
-    }
-    S.dirty = true            // 没成：本地书架里还留着 pos，下次打开再推
-    return false
-  }
-
-  S.dirty = false
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const got = await getJSON('/v1/state/progress').catch(() => null)
-    if (!got) {                        // 远端还没有这个对象：新建
-      const body = progressBody()
-      body.books[S.book.uid] = rowFor(pos, total)
+  if (force && S.book && !S.opening && !pendingProgress[S.book.uid]) rememberProgress()
+  if (pushProgress.busy) return false
+  const mine = { ...pendingProgress }
+  if (!Object.keys(mine).length) return false
+  pushProgress.busy = true
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const got = opt.keepalive && S.progressEtag
+        ? { body: { books: S.progressBooks }, etag: S.progressEtag }
+        : await getJSON('/v1/state/progress')
+      const remote = got?.body || {}
+      const books = { ...(remote.books || {}) }
+      for (const [uid, row] of Object.entries(mine)) {
+        const old = books[uid] || {}
+        if (Number(old.at || 0) <= row.at) books[uid] = {
+          ...old, ...row, hidden: !!old.hidden,
+          total: Math.max(Number(old.total) || 0, row.total),
+        }
+      }
+      const headers = { 'content-type': 'application/json' }
+      if (got?.etag) headers['if-match'] = got.etag
+      else headers['x-create'] = '1'
       const put = await req('/v1/state/progress', {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json', 'x-create': '1' },
-        body: JSON.stringify(body),
+        method: 'PUT', headers,
+        body: JSON.stringify({ ...remote, v: remote.v || 1,
+          schema: Math.max(Number(remote.schema) || 1, 1), updated_at: ts(), device: DEVICE, books }),
+        ...(opt.keepalive ? { keepalive: true } : {}),
       })
       if (put.ok) {
-        S.progressBooks = { ...body.books }
-        S.progressEtag = put.headers.get('etag') || S.progressEtag
+        S.progressBooks = books
+        S.progressEtag = put.headers.get('etag') || ''
+        for (const [uid, row] of Object.entries(mine)) {
+          if (pendingProgress[uid] === row) delete pendingProgress[uid]
+        }
+        saveProgressQueue()
+        S.dirty = !!(S.book && pendingProgress[S.book.uid])
         return true
       }
-      continue
+      if (opt.keepalive || ![412, 428].includes(put.status)) return false
     }
-    const remote = got.body || {}
-    S.progressEtag = got.etag || ''
-    const books = (remote.books && typeof remote.books === 'object') ? remote.books : {}
-    books[S.book.uid] = rowFor(pos, total, books[S.book.uid] || {})
-    const body = {
-      v: remote.v || 1,
-      schema: Math.max(Number(remote.schema) || 1, 1),
-      updated_at: ts(),
-      device: DEVICE,
-      books,
-    }
-    const put = await req('/v1/state/progress', {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json', 'if-match': got.etag },
-      body: JSON.stringify(body),
-    })
-    if (put.ok) {
-      S.progressBooks = { ...books }
-      S.progressEtag = put.headers.get('etag') || S.progressEtag
-      return true
-    }
-    if (put.status !== 412 && put.status !== 428) return false
+    return false
+  } finally {
+    pushProgress.busy = false
   }
-  return false
 }
 
 /* ── 排版设置：只在本机（localStorage），不进云端 ──────────
@@ -749,6 +765,7 @@ function saveLayout() {
     返回 false 表示"这个方向已经到头了"，交给调用方去翻章。 */
 function scrollStep(dy) {
   const r = S.view && S.view.renderer
+  if (r?.scrolled && typeof r.scrollContinuous === 'function') return r.scrollContinuous(dy)
   if (!r || typeof r.scrollToAnchor !== 'function') return false
   const size = Number(r.viewSize) || 0
   if (!size) return false
@@ -813,20 +830,42 @@ $('#tools').addEventListener('click', (e) => {
   saveSettings(STEP[act]())
 })
 
-$('#open-tools').addEventListener('click', () => { $('#tools').hidden = !$('#tools').hidden;
-  if (!$('#tools').hidden) paintValues() })
+function panelsOpen() { return !$('#tools').hidden || !$('#toc-panel').hidden }
+function closePanels() {
+  const open = panelsOpen()
+  $('#tools').hidden = true
+  $('#toc-panel').hidden = true
+  $('#panel-backdrop').hidden = true
+  $('#toc').setAttribute('aria-expanded', 'false')
+  $('#open-tools').setAttribute('aria-expanded', 'false')
+  if (open) barsShow()
+  return open
+}
+function togglePanel(id) {
+  const open = !$('#' + id).hidden
+  closePanels()
+  if (open) return
+  $('#' + id).hidden = false
+  $('#panel-backdrop').hidden = false
+  $(id === 'tools' ? '#open-tools' : '#toc').setAttribute('aria-expanded', 'true')
+  barsShow()
+  if (id === 'tools') paintValues()
+  else markCurrentTOC(S.view?.lastLocation?.tocItem, true)
+}
+$('#open-tools').addEventListener('click', () => togglePanel('tools'))
+$('#panel-backdrop').addEventListener('click', e => { e.preventDefault(); closePanels() })
+$('#panel-backdrop').addEventListener('wheel', e => e.preventDefault(), { passive: false })
 
 /** 回书架：先把界面切过去，再去推网络。
  *  以前是"await 推完才切"，网一抖（401/超时/412）就什么都不发生，看着像按钮坏了。 */
 function goShelf() {
-  $('#tools').hidden = true
-  $('#toc-panel').hidden = true
+  closePanels()
   document.body.classList.remove('bare')
   try { statCommit() } catch (e) { /* 统计收不了场也不该拦着人走 */ }
   show('shelf-pane')
   loadShelf().catch(() => {})
   pushProgress(true).catch(() => {})
-  flushStats(false).catch(() => {})
+  flushStats(false).then(loadStatsLine).catch(() => {})
 }
 
 $('#back').addEventListener('click', goShelf)
@@ -850,9 +889,18 @@ function renderTOC() {
     li.className = 'toc-item'
     li.style.paddingLeft = 12 + it.depth * 16 + 'px'
     li.textContent = it.label
+    li.dataset.href = it.href || ''
+    li.setAttribute('role', 'button')
+    li.tabIndex = 0
     li.addEventListener('click', async () => {
-      $('#toc-panel').hidden = true
+      closePanels()
       try { await S.view.goTo(it.href) } catch (e) { toast('跳不过去：' + it.label) }
+    })
+    li.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' && e.key !== ' ') return
+      e.preventDefault()
+      e.stopPropagation()
+      li.click()
     })
     list.appendChild(li)
   }
@@ -864,8 +912,18 @@ function renderTOC() {
   }
 }
 
-$('#toc').addEventListener('click', () => { $('#toc-panel').hidden = !$('#toc-panel').hidden })
-$('#toc-close').addEventListener('click', () => { $('#toc-panel').hidden = true })
+function markCurrentTOC(item, scroll = false) {
+  const href = item?.href || S.view?.lastLocation?.tocItem?.href
+  let active = null
+  for (const li of document.querySelectorAll('#toc-list .toc-item')) {
+    const selected = !!href && li.dataset.href === href
+    if (selected) { li.setAttribute('aria-current', 'location'); active = li }
+    else li.removeAttribute('aria-current')
+  }
+  if (scroll && active) active.scrollIntoView({ block: 'center' })
+}
+$('#toc').addEventListener('click', () => togglePanel('toc-panel'))
+$('#toc-close').addEventListener('click', closePanels)
 
 /* ── 翻页、滚动与快捷键 ───────────────────────────────── */
 
@@ -877,6 +935,7 @@ function turn(dir) {
 
 /** 滚轮：翻页模式下一页一动；滚动模式往下滚，滚到头就接下一章 */
 function onWheel(e) {
+  if (panelsOpen()) return
   if (S.flow === 'scrolled') {
     const px = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? window.innerHeight : 1
     const dy = e.deltaY * px
@@ -909,6 +968,8 @@ let ignoreClickUntil = 0
 function onTapTurn(e) {
   if (document.body.dataset.pane !== 'reader-pane') return
   if (performance.now() < ignoreClickUntil) return
+  if (closePanels()) return
+  if (e.view?.getSelection()?.type === 'Range') return
   if (e.clientY > window.innerHeight - 84) {
     if (document.body.classList.contains('bare')) barsShow()
     else barsHide()
@@ -934,7 +995,7 @@ function barsShow(ms = 2600) {
   document.body.classList.remove('bare')
   clearTimeout(barsTimer)
   barsTimer = setTimeout(() => {
-    if (document.body.dataset.pane === 'reader-pane') document.body.classList.add('bare')
+    if (document.body.dataset.pane === 'reader-pane' && !panelsOpen()) document.body.classList.add('bare')
   }, ms)
 }
 function barsHide() {
@@ -964,6 +1025,7 @@ document.addEventListener('mousemove', (e) => {
 // "再点一下收起"在底部那一块永远点不动（按钮自己有自己的事，不拦）。
 document.querySelector('#hud').addEventListener('click', (e) => {
   if (e.target && e.target.closest && e.target.closest('button')) return
+  closePanels()
   barsHide()
 })
 
@@ -974,6 +1036,7 @@ function hookDoc(doc) {
   hookedDocs.add(doc)
   doc.addEventListener('wheel', onWheel, { passive: false })
   doc.addEventListener('click', onTapTurn)
+  doc.addEventListener('keydown', onReaderKey)
   forceFamily(doc)          // 新章节（新 iframe）也要按上当前字体
 }
 
@@ -996,6 +1059,7 @@ function bindView(el) {
   el.addEventListener('tap', (e) => {
     ignoreClickUntil = performance.now() + 500
     if (document.body.dataset.pane !== 'reader-pane') return
+    if (closePanels()) return
     const d = e.detail || {}
     // 底栏正开着：再点一下正文就收起来——**不管点在中间还是最下面那一条**。
     // 以前这里对"最下面一条"一律 barsShow()，可底栏一升起来，那一条正好被它自己占住，
@@ -1048,10 +1112,13 @@ function toggleFull() {
 
 $('#full').addEventListener('click', toggleFull)
 
-document.addEventListener('keydown', (e) => {
+function onReaderKey(e) {
   if (document.body.dataset.pane !== 'reader-pane') return
   if (e.target && /input|textarea/i.test(e.target.tagName)) return
   const k = e.key
+  if (e.ctrlKey || e.altKey || e.metaKey) return
+  if (k === 'Escape' && panelsOpen()) { e.preventDefault(); closePanels(); return }
+  if (panelsOpen()) return
   const screen = () => window.innerHeight * 0.9
   const scrollOnly = (dy) => (S.flow === 'scrolled' ? scrollStep(dy) : false)
   if (k === 'ArrowRight' || k === 'j') { e.preventDefault(); turn(1) }
@@ -1062,12 +1129,13 @@ document.addEventListener('keydown', (e) => {
   else if (k === 'PageUp') { e.preventDefault(); if (!scrollOnly(-screen())) turn(-1) }
   else if (k === 'Escape') {
     const open = !$('#tools').hidden || !$('#toc-panel').hidden
-    if (open) { $('#tools').hidden = true; $('#toc-panel').hidden = true }
+    if (open) closePanels()
     else barsToggle()                 // 没开面板时：叫出/收起底栏
     return
   }
   if (document.body.classList.contains('bare')) barsShow(2000)
-})
+}
+document.addEventListener('keydown', onReaderKey)
 
 $('#view-wrap').addEventListener('click', onTapTurn)
 $('#view-wrap').addEventListener('wheel', onWheel, { passive: false })
@@ -1139,6 +1207,7 @@ function statOpen(book, pos) {
   STAT.chars = 0
   STAT.lastPos = Math.max(0, Math.round(pos || 0))
   STAT.lastMove = STAT.start
+  STAT.snapshot = ''
 }
 
 /** 挪了一次位置：判断这算不算"读过去了一页" */
@@ -1170,17 +1239,18 @@ setInterval(() => {
   if (now - STAT.lastMove > IDLE_SEC) return            // 三分钟没动，先不计时
   STAT.sec += TICK_SEC
   STAT.end = now
+  statCheckpoint()                       // 手机被杀进程前，每拍保存累计会话
 }, TICK_SEC * 1000)
 
-/** 收场：把这一场（够 1 分钟才算）放进待推队列 */
-function statCommit() {
-  if (!STAT.uid || !STAT.start) { STAT.uid = ''; return }
+/** 同一场按身份更新累计值；前台上传不切断阅读会话。 */
+function statCheckpoint() {
+  if (!STAT.uid || !STAT.start) return
   const sec = Math.round(STAT.sec)
   let chars = Math.round(STAT.chars)
   const cap = Math.round(sec * MAX_CHARS_PER_SEC)
   if (chars > cap) chars = cap
   if (sec >= MIN_SESSION_SEC) {
-    STAT.pending.push({
+    const row = {
       k: STAT.uid,
       title: STAT.title,
       start: Math.round(STAT.start * 1000) / 1000,
@@ -1188,9 +1258,22 @@ function statCommit() {
       sec,
       chars,
       gaps: [],
-    })
+    }
+    const snapshot = JSON.stringify(row)
+    if (STAT.snapshot === snapshot) return
+    STAT.snapshot = snapshot
+    const index = STAT.pending.findIndex(s => sessKey(s) === sessKey(row))
+    if (index < 0) STAT.pending.push(row)
+    else STAT.pending[index] = row
     STAT.pending = STAT.pending.slice(-40)
+    savePending()
   }
+}
+
+/** 收场：累计值已经落盘，重复关闭事件不会重复记账。 */
+function statCommit() {
+  if (!STAT.uid || !STAT.start) return
+  statCheckpoint()
   STAT.uid = ''
   STAT.title = ''
   STAT.start = 0
@@ -1210,6 +1293,27 @@ function dayKey(d) {
 
 const sessKey = (s) => `${s.k}|${Math.round(Number(s.start) * 1000) / 1000}`
 
+// 只把本次会话增量加到已有汇总，保留没有明细的历史日账。
+function applyStatDelta(days, books, row, sign) {
+  const start = Number(row.start) || 0
+  const end = Math.max(start + 1, Number(row.end) || start + Number(row.sec))
+  const sec = Number(row.sec) || 0, chars = Number(row.chars) || 0
+  const add = (map, key, fraction) => {
+    const old = map[key] || {}
+    map[key] = { ...old, sec: Math.max(0, (Number(old.sec) || 0) + sign * sec * fraction),
+      chars: Math.max(0, (Number(old.chars) || 0) + sign * chars * fraction) }
+  }
+  for (let at = start; at < end;) {
+    const next = new Date(at * 1000)
+    next.setHours(24, 0, 0, 0)
+    const until = Math.min(end, next.getTime() / 1000)
+    add(days, dayKey(new Date(at * 1000)), (until - at) / (end - start))
+    at = until
+  }
+  add(books, row.k, 1)
+  books[row.k].title = row.title || books[row.k].title || row.k
+}
+
 /** 把待推的会话并进云端账本：先 GET、按身份去重、再整份 PUT（带 if-match）。
     推成功才从队列里删；推不上就留在本机（已落盘），下一轮或下次打开接着推——
     同样的会话身份重复推不会记两遍（合并端也按身份取并集）。 */
@@ -1219,51 +1323,56 @@ async function pushStats(keepalive) {
   pushStats.busy = true
   const mine = STAT.pending.slice()
   try {
-    const got = await getJSON('/v1/state/stats').catch(() => null)
-    const remote = (got && got.body) || {}
-    const sessions = Array.isArray(remote.sessions) ? remote.sessions.slice() : []
-    const seen = new Set(sessions.map(sessKey))
-    for (const s of mine) {
-      const id = sessKey(s)
-      if (seen.has(id)) continue
-      sessions.push(s)
-      seen.add(id)
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const got = await getJSON('/v1/state/stats')
+      const remote = (got && got.body) || {}
+      const sessions = Array.isArray(remote.sessions) ? remote.sessions.slice() : []
+      const days = { ...(remote.days || {}) }, books = { ...(remote.books || {}) }
+      for (const s of mine) {
+        const id = sessKey(s)
+        const index = sessions.findIndex(row => sessKey(row) === id)
+        if (index >= 0 && Number(s.sec) < Number(sessions[index].sec || 0)) continue
+        if (index >= 0) applyStatDelta(days, books, sessions[index], -1)
+        applyStatDelta(days, books, s, 1)
+        if (index < 0) sessions.push(s)
+        else sessions[index] = s
+      }
+      const body = {
+        ...remote,                     // 云端还有别的键（version/schema…）原样带回去，别一推就掉
+        v: Math.max(Number(remote.v) || 1, 1),
+        updated_at: ts(),
+        device: DEVICE,
+        sessions,
+        days, books,
+      }
+      const headers = { 'content-type': 'application/json' }
+      if (got && got.etag) headers['if-match'] = got.etag
+      else headers['x-create'] = '1'
+      const opt = { method: 'PUT', headers, body: JSON.stringify(body) }
+      if (keepalive) opt.keepalive = true
+      const put = await req('/v1/state/stats', opt).catch(() => null)
+      if (put && [412, 428].includes(put.status) && !keepalive) continue
+      if (!put || !put.ok) return false
+      // 上传过程中计时器可能更新了这场，只有已确认的快照能出队。
+      STAT.pending = STAT.pending.filter((s) => !mine.includes(s))
+      savePending()
+      return true
     }
-    const body = {
-      ...remote,                     // 云端还有别的键（version/schema…）原样带回去，别一推就掉
-      v: Math.max(Number(remote.v) || 1, 1),
-      updated_at: ts(),
-      device: DEVICE,
-      sessions,
-      days: (remote.days && typeof remote.days === 'object') ? remote.days : {},
-      books: (remote.books && typeof remote.books === 'object') ? remote.books : {},
-    }
-    const headers = { 'content-type': 'application/json' }
-    if (got && got.etag) headers['if-match'] = got.etag
-    else headers['x-create'] = '1'
-    const opt = { method: 'PUT', headers, body: JSON.stringify(body) }
-    if (keepalive) opt.keepalive = true
-    const put = await req('/v1/state/stats', opt).catch(() => null)
-    if (!put || !put.ok) return false
-    const done = new Set(mine.map(sessKey))
-    STAT.pending = STAT.pending.filter((s) => !done.has(sessKey(s)))
-    savePending()
-    return true
+    return false
   } finally {
     pushStats.busy = false
   }
 }
 
-/** 收场 + 推上去；restart 时（15 分钟那一轮）如果还开着书就接着记下一场 */
+/** 收场 + 推上去；restart 时如果还开着书就接着记下一场 */
 async function flushStats(keepalive, opt = {}) {
   const book = S.book
   statCommit()
-  const ok = await pushStats(keepalive).catch(() => false)
   if (opt.restart && book && document.visibilityState === 'visible'
       && document.body.dataset.pane === 'reader-pane') {
     statOpen(book, S.pos)
   }
-  return ok
+  return pushStats(keepalive).catch(() => false)
 }
 
 async function loadStatsLine() {
@@ -1278,26 +1387,37 @@ async function loadStatsLine() {
   el.textContent = `今天 ${min} 分钟 · ${fmt(cell.chars)} 字`
 }
 
-/* ── 同步节奏：不做实时 ───────────────────────────────────
-   开着页面：每 15 分钟一次（进度有变动才发、统计有会话才发）。
+/* ── 同步节奏 ───────────────────────────────────────────
+   开着页面：每 5 分钟上传已落盘的进度和会话快照；失败退避。
    关页面 / 切到后台：立刻推一次（带 keepalive，不然页面一关请求就没了）。 */
 
 function flushProgress() {
-  if (S.book && S.dirty) pushProgress(true, { keepalive: true }).catch(() => { /* 关页面了，失败也没处提示 */ })
+  pushProgress(false, { keepalive: true }).catch(() => {})
   flushStats(true).catch(() => {})
 }
 
-setInterval(() => {
-  if (S.dirty) pushProgress(false).catch(() => {})
-  if (STAT.pending.length || (STAT.uid && STAT.sec >= MIN_SESSION_SEC)) {
-    flushStats(false, { restart: true }).catch(() => {})
-  }
-}, S.syncEveryMs)
+const SYNC = { failures: 0, retryAt: 0 }
+async function syncPending() {
+  if (document.hidden || Date.now() < SYNC.retryAt) return
+  statCheckpoint()
+  const progress = Object.keys(pendingProgress).length > 0
+  const stats = STAT.pending.length > 0
+  if (!progress && !stats) return
+  const result = await Promise.all([
+    progress ? pushProgress(false).catch(() => false) : true,
+    stats ? pushStats(false).catch(() => false) : true,
+  ])
+  SYNC.failures = result.every(Boolean) ? 0 : SYNC.failures + 1
+  SYNC.retryAt = SYNC.failures
+    ? Date.now() + Math.min(30 * 60 * 1000, S.syncEveryMs * 2 ** (SYNC.failures - 1)) : 0
+}
+setInterval(syncPending, S.syncEveryMs)
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return flushProgress()          // 收场 + 推上去（队列已落盘，推不上也不丢）
   // 切回来接着记：刚才那一推已经把这一场收场了，不重开就再也不计数
   claimTab()
+  pushProgress().catch(() => {})
   if (!STAT.uid && S.book && document.body.dataset.pane === 'reader-pane') statOpen(S.book, S.pos)
   if (STAT.pending.length) flushStats(false).catch(() => {})
 })
@@ -1306,11 +1426,16 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pageshow', (e) => {
   if (!e.persisted) return
   claimTab()
+  pushProgress().catch(() => {})
   if (!STAT.uid && S.book && document.body.dataset.pane === 'reader-pane') statOpen(S.book, S.pos)
   if (STAT.pending.length) flushStats(false).catch(() => {})
 })
 window.addEventListener('pagehide', flushProgress)
 window.addEventListener('beforeunload', flushProgress)
+window.addEventListener('online', () => {
+  pushProgress().catch(() => {})
+  pushStats(false).catch(() => {})
+})
 
 /* ── 网页自己传上来的书：把总字数补上 ─────────────────────
    桌面端传书时顺手算好了章节表和总字数（/v1/lite/<uid>/index.json）；
@@ -1359,7 +1484,7 @@ async function ensureTotal(book) {
 
 /* ── 阅读统计页：能看到数就行，不做花活 ────────────────────
    数据就是云端账本（/v1/state/stats）：days 是每日小计，books 是每本书的累计。
-   网页只往里加会话，日账/书账是桌面端合并时重算的，所以这里显示的是"所有设备合起来"。 */
+   网页上传会话时一并更新日账/书账，手机读完即可看到新增统计。 */
 
 function statRow(name, sec, chars, max) {
   const row = document.createElement('div')
@@ -1385,6 +1510,8 @@ async function openStats() {
   $('#shelf-pane').hidden = true
   $('#stats-pane').hidden = false
   document.body.dataset.pane = 'stats-pane'
+  statCheckpoint()
+  await pushStats(false).catch(() => {})
   const got = await getJSON('/v1/state/stats').catch(() => null)
   const doc = (got && got.body) || {}
   const days = (doc.days && typeof doc.days === 'object') ? doc.days : {}

@@ -146,6 +146,7 @@ def launch(port=9223, profile=None):
     proc = subprocess.Popen([
         EDGE, "--headless=new", "--remote-debugging-port=%d" % port,
         "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check",
+        "--edge-skip-compat-layer-relaunch",
         "--disable-gpu", "--window-size=1100,900", "about:blank",
     ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     t0 = time.time()

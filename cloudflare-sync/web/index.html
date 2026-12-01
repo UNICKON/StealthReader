@@ -60,8 +60,9 @@
 
 <section id="reader-pane" class="pane reader" hidden>
   <div id="view-wrap"><foliate-view id="view"></foliate-view></div>
+  <div id="panel-backdrop" class="panel-backdrop" hidden aria-hidden="true"></div>
 
-  <nav id="toc-panel" class="toc" hidden>
+  <nav id="toc-panel" class="toc" hidden aria-label="目录">
     <div class="toc-head"><b>目录</b><button id="toc-close" class="ghost" type="button">×</button></div>
     <ol id="toc-list"></ol>
   </nav>
@@ -89,8 +90,8 @@
   <div id="hud" class="hud">
     <button id="back" class="ghost" type="button">← 书架</button>
     <span id="pos" class="meta">—</span>
-    <button id="toc" class="ghost" type="button">目录</button>
-    <button id="open-tools" class="ghost" type="button">Aa</button>
+    <button id="toc" class="ghost" type="button" aria-controls="toc-panel" aria-expanded="false">目录</button>
+    <button id="open-tools" class="ghost" type="button" aria-controls="tools" aria-expanded="false" aria-label="阅读设置">Aa</button>
     <button id="full" class="ghost" type="button" title="全屏（iPhone 上要先添加到主屏幕）">全屏</button>
   </div>
 </section>

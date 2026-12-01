@@ -159,6 +159,9 @@ body.bare .hud { transform: translateY(130%); opacity: 0; pointer-events: none; 
   border: 1px solid var(--ui-line);
   border-radius: 14px;
   padding: 12px 14px 8px;
+  max-height: calc(100dvh - 100px - var(--sat) - var(--sab));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   z-index: 6;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
 }
@@ -208,6 +211,9 @@ body.bare .hud { transform: translateY(130%); opacity: 0; pointer-events: none; 
 #toc-list { list-style: none; margin: 0; padding: 8px 0 40px; overflow-y: auto; flex: 1; }
 .toc-item { padding: 9px 14px; font-size: 14px; cursor: pointer; line-height: 1.4; }
 .toc-item:hover { background: #221e1a; }
+.toc-item[aria-current="location"] { color: var(--accent); background: #2b251b; border-left: 3px solid var(--accent); }
+#toc-list { overscroll-behavior: contain; }
+.panel-backdrop { position: fixed; inset: 0; z-index: 4; touch-action: none; }
 
 .toast {
   position: fixed;
