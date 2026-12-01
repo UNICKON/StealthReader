@@ -212,6 +212,7 @@ const setStylesImportant = (el, styles) => {
 }
 
 class View {
+    #destroyed = false
     #observer = new ResizeObserver(() => this.expand())
     #element = document.createElement('div')
     #iframe = document.createElement('iframe')
@@ -366,6 +367,7 @@ class View {
         }
     }
     expand() {
+        if (this.#destroyed || !this.document?.documentElement) return
         const { documentElement } = this.document
         if (this.#column) {
             const side = this.#vertical ? 'height' : 'width'
@@ -422,7 +424,8 @@ class View {
         return this.#overlayer
     }
     destroy() {
-        if (this.document) this.#observer.unobserve(this.document.body)
+        this.#destroyed = true
+        this.#observer.disconnect()
     }
 }
 
@@ -444,6 +447,7 @@ export class Paginator extends HTMLElement {
     #views = new Map()
     #loading = new Map()
     #epoch = 0
+    #layoutOffset = 0
     #vertical = false
     #rtl = false
     #margin = 0
@@ -577,6 +581,7 @@ export class Paginator extends HTMLElement {
         this.#container.addEventListener('scroll', () => {
             this.#selectScrolledView()
             this.#lastOffset = this.start
+            this.#layoutOffset = this.#viewOffset()
             this.dispatchEvent(new Event('scroll'))
         })
         this.#container.addEventListener('scroll', debounce(() => {
@@ -709,7 +714,7 @@ export class Paginator extends HTMLElement {
             // 上游是拿 #anchor 重新定位，而 #anchor 常常还停在上一页的范围，
             // 于是刚翻过去的一页会被弹回来（手机上的手感就是翻页乱跳）。
             onExpand: () => {
-                if (this.continuous) { this.#restoreScrolledOffset(); return }
+                if (this.continuous) { this.#preserveScrolledLayout(); return }
                 const want = this.#lastOffset
                 if (!Number.isFinite(want) || Math.abs(this.start - want) <= 2) return
                 try { this.#scrollTo(want, 'page') } catch (e) { /* 还没有 view */ }
@@ -728,6 +733,16 @@ export class Paginator extends HTMLElement {
         if (!this.#view || !this.continuous) return
         const top = this.#viewOffset() + Math.max(0, this.#lastOffset)
         if (Math.abs(this.#container.scrollTop - top) > 1) this.#container.scrollTop = top
+        this.#layoutOffset = this.#viewOffset()
+    }
+    #preserveScrolledLayout() {
+        if (!this.#view || !this.continuous) return
+        // Appending/resizing a chapter below the viewport must not rewind a live gesture.
+        const offset = this.#viewOffset()
+        const delta = offset - this.#layoutOffset
+        if (delta) this.#container.scrollTop += delta
+        this.#layoutOffset = offset
+        this.#lastOffset = this.start
     }
     #selectScrolledView() {
         if (!this.continuous || !this.#view) return
@@ -739,26 +754,34 @@ export class Paginator extends HTMLElement {
         if (!active || active[0] === this.#index) return
         ;[this.#index, this.#view] = active
         this.#lastOffset = this.start
+        this.#layoutOffset = this.#viewOffset()
         this.#afterScroll('scroll')
         this.#fillNeighbors()
     }
     #pruneViews(all = false) {
         const keep = new Set([this.#index, this.#adjacentIndex(-1), this.#adjacentIndex(1)])
-        const offset = this.#lastOffset
+        const top = this.#container.scrollTop
+        const offset = this.start
+        let removed = false
         for (const [index, view] of this.#views) {
-            if (view === this.#view || (!all && keep.has(index))) continue
+            const begin = view.element.offsetTop
+            const end = begin + view.element.getBoundingClientRect().height
+            const nearViewport = end >= top - this.size && begin <= top + this.size * 2
+            if (view === this.#view || (!all && (keep.has(index) || nearViewport))) continue
             view.destroy()
             view.element.remove()
             this.#views.delete(index)
             this.sections[index]?.unload?.()
+            removed = true
         }
+        if (!removed) return
         this.#lastOffset = offset
         this.#restoreScrolledOffset()
     }
     #fillNeighbors() {
         if (!this.continuous || !this.#view) return
         this.#pruneViews()
-        for (const index of [this.#adjacentIndex(-1), this.#adjacentIndex(1)]) {
+        for (const index of this.#neighborCandidates()) {
             if (index == null || this.#views.has(index) || this.#loading.has(index)) continue
             const epoch = this.#epoch
             const loading = this.#loadNeighbor(index, epoch)
@@ -767,11 +790,26 @@ export class Paginator extends HTMLElement {
             this.#loading.set(index, loading)
         }
     }
+    #neighborCandidates() {
+        if (!this.continuous || !this.#views.size || this.#views.size >= 64) return []
+        const ordered = [...this.#views].sort(([a], [b]) => a - b)
+        const [firstIndex, first] = ordered[0], [lastIndex, last] = ordered.at(-1)
+        const top = this.#container.scrollTop
+        const bottom = last.element.offsetTop + last.element.getBoundingClientRect().height
+        // Short sections can require several chapters to fill a viewport. One neighbor is
+        // sufficient for a long chapter; otherwise extend to one viewport past each edge.
+        const before = top - first.element.offsetTop < this.size
+            || !this.#views.has(this.#adjacentIndex(-1))
+        const after = bottom < top + this.size * 2
+            || !this.#views.has(this.#adjacentIndex(1))
+        return [before ? this.#adjacentIndex(-1, firstIndex) : null,
+            after ? this.#adjacentIndex(1, lastIndex) : null]
+    }
     async #loadNeighbor(index, epoch) {
         const src = await this.sections[index].load()
         if (epoch !== this.#epoch || !this.continuous) return
         const view = new View({ container: this, onExpand: () => {
-            if (this.#views.get(index) === view) this.#restoreScrolledOffset()
+            if (this.#views.get(index) === view) this.#preserveScrolledLayout()
         } })
         // Render offscreen first: inserting a half-sized iframe above the reader would jump.
         Object.assign(view.element.style, { position: 'absolute', visibility: 'hidden', top: '0' })
@@ -792,7 +830,7 @@ export class Paginator extends HTMLElement {
                 return this.#beforeRender(info)
             })
             if (epoch !== this.#epoch || !this.continuous ||
-                ![this.#adjacentIndex(-1), this.#adjacentIndex(1)].includes(index)) {
+                !this.#neighborCandidates().includes(index)) {
                 view.destroy(); view.element.remove(); return
             }
             const offset = this.start
@@ -803,15 +841,17 @@ export class Paginator extends HTMLElement {
             this.dispatchEvent(new CustomEvent('create-overlayer', { detail: {
                 doc: view.document, index, attach: overlayer => view.overlayer = overlayer,
             } }))
+            this.#fillNeighbors()
         } catch (error) { view.destroy(); view.element.remove(); throw error }
     }
     scrollContinuous(distance) {
         if (!this.continuous) return false
         const before = this.#container.scrollTop
         this.#container.scrollTop += distance
+        const moved = Math.abs(before - this.#container.scrollTop) > 0.5
         this.#selectScrolledView()
         this.#lastOffset = this.start
-        return Math.abs(before - this.#container.scrollTop) > 0.5
+        return moved
     }
     #beforeRender({ vertical, rtl, background }) {
         this.#vertical = vertical
@@ -1088,7 +1128,7 @@ export class Paginator extends HTMLElement {
         // 只有最底下那一条能叫出底栏。现在把点击照常抛上去，由外面决定叫/收。
         if (!state.link && Math.abs(dx) < TAP_SLOP && Math.abs(dy) < TAP_SLOP)
             return this.#tapAt(state.cx, state.cy, false)
-        if (this.continuous && this.#views.size > 1) return
+        if (this.continuous) { this.#fillNeighbors(); return }
         if (Math.abs(dy) < 30 || Math.abs(dy) < Math.abs(dx) * 1.2) return
         const now = performance.now()
         if (now - this.#lastSectionTurn < 900) return
@@ -1282,7 +1322,11 @@ export class Paginator extends HTMLElement {
     }
     #scrollPrev(distance) {
         if (!this.#view) return true
-        if (this.continuous && this.scrollContinuous(-(distance ?? this.size))) return false
+        if (this.continuous) {
+            this.scrollContinuous(-(distance ?? this.size))
+            this.#fillNeighbors()
+            return false
+        }
         if (this.scrolled) {
             if (this.start > 0) return this.#scrollTo(
                 Math.max(0, this.start - (distance ?? this.size)), null, true)
@@ -1294,7 +1338,11 @@ export class Paginator extends HTMLElement {
     }
     #scrollNext(distance) {
         if (!this.#view) return true
-        if (this.continuous && this.scrollContinuous(distance ?? this.size)) return false
+        if (this.continuous) {
+            this.scrollContinuous(distance ?? this.size)
+            this.#fillNeighbors()
+            return false
+        }
         if (this.scrolled) {
             if (this.viewSize - this.end > 2) return this.#scrollTo(
                 Math.min(this.viewSize, distance ? this.start + distance : this.end), null, true)
@@ -1311,8 +1359,8 @@ export class Paginator extends HTMLElement {
     get atEnd() {
         return this.#adjacentIndex(1) == null && this.page >= this.pages - 2
     }
-    #adjacentIndex(dir) {
-        for (let index = this.#index + dir; this.#canGoToIndex(index); index += dir)
+    #adjacentIndex(dir, from = this.#index) {
+        for (let index = from + dir; this.#canGoToIndex(index); index += dir)
             if (this.sections[index]?.linear !== 'no') return index
     }
     async #turnPage(dir, distance) {

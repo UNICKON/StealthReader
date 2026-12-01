@@ -11,7 +11,7 @@ import reader_mock_server as mock
 from probe_web_mobile import HOOK, tap
 
 
-def make_book():
+def make_book(paragraphs=14):
     out = io.BytesIO()
     with zipfile.ZipFile(out, 'w') as z:
         z.writestr('mimetype', 'application/epub+zip')
@@ -23,7 +23,7 @@ def make_book():
         links = ''.join('<li><a href="c%d.xhtml">章节 %d</a></li>' % (i, i) for i in range(40))
         z.writestr('nav.xhtml', '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>目录</title></head><body><nav epub:type="toc"><ol>%s</ol></nav></body></html>' % links)
         for i in range(40):
-            body = '<h1>章节 %d</h1>' % i + ''.join('<p>第%d段，%s</p>' % (n, '连续阅读正文清晰，章节之间自然衔接。' * 4) for n in range(14))
+            body = '<h1>章节 %d</h1>' % i + ''.join('<p>第%d段，%s</p>' % (n, '连续阅读正文清晰，章节之间自然衔接。' * 4) for n in range(paragraphs))
             z.writestr('c%d.xhtml' % i, '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>章节 %d</title></head><body>%s</body></html>' % (i, body))
     data = out.getvalue()
     sha = hashlib.sha256(data).hexdigest()
@@ -78,6 +78,20 @@ def main():
         after = json.loads(cdp.js(SNAPSHOT))
         assert after['index'] >= 1 and len(after['frames']) <= 3
         assert after['index'] - 1 in [f['i'] for f in after['frames']], 'previous chapter stays available'
+        cdp.js("""{
+          const r=document.querySelector('#view').renderer;
+          const box=window.__shadows.find(s=>s.host===r).querySelector('#container');
+          const contents=r.getContents(), active=contents[0].doc;
+          const below=contents.find(c=>c.index>contents[0].index).doc;
+          box.scrollTop+=90; // A new gesture before its asynchronous scroll event arrives.
+          below.body.style.setProperty('padding-bottom','37px','important');
+          r.setStyles(active.head.querySelector('style:last-of-type').textContent);
+        };1""")
+        time.sleep(.3)
+        resized = json.loads(cdp.js(SNAPSHOT))
+        assert resized['index'] == after['index'] and abs(resized['start']-after['start']-90)<2, 'chapter resize must not rewind a pending scroll gesture'
+        after = resized
+        print('PASS: resizing a prefetched chapter cannot rewind a new scroll gesture', flush=True)
         cdp.js("document.body.classList.add('bare');1")
         tap(cdp,195,420)
         time.sleep(.3)
