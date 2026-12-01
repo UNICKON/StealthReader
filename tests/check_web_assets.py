@@ -115,8 +115,15 @@ def main():
                   b"setTimeout(() => { pushProgress() }, 2500)" not in live)
             check("线上 app.js 滚动走 scrollToAnchor（closed shadow 拿不到 #container）",
                   b"scrollToAnchor" in live)
-            check("线上 app.js 每 15 分钟同步一次（syncEveryMs = 900000）",
-                  b"syncEveryMs: 15 * 60 * 1000" in live)
+            # 2026-12-01 起：本机每翻页都落盘，云端改成每 5 分钟合并上传（免费额度）
+            check("线上 app.js 每 5 分钟合并上传一次（syncEveryMs = 300000）",
+                  b"syncEveryMs: 5 * 60 * 1000" in live)
+            check("线上 app.js 进度先落本机（sr.pendingprogress.v1）",
+                  b"sr.pendingprogress.v1" in live)
+            check("线上 app.js 上传失败会退避重试（2 ** (SYNC.failures - 1)，封顶 30 分钟）",
+                  b"2 ** (SYNC.failures - 1)" in live and b"30 * 60 * 1000" in live)
+            check("线上 app.js 会话按拍存累计快照（statCheckpoint）",
+                  b"function statCheckpoint" in live)
             check("线上 app.js 设置只存本机（sr.settings.v1，完全不碰 /v1/state/settings）",
                   b"sr.settings.v1" in live and b"/v1/state/settings" not in live)
             check("线上 app.js 网页端会记阅读统计（pushStats → /v1/state/stats）",
