@@ -143,12 +143,12 @@ def main():
         check("状态行说了云端几本、补了几本", ("云端" in status and "补下 1 本" in status), status)
         check("没有真的连网（SyncClient 替身只被建了一次）", len(CALLS["clients"]) == 1, CALLS["clients"])
 
-        # ---- 同步节奏：不做实时，改动后等 15 分钟；另外每 15 分钟问一次远端 ----
+        # ---- 同步节奏：本地改动防抖 15 分钟；每 5 分钟接收远端 ----
         check("自动同步最小间隔 = 15 分钟", app_mod.SYNC_MIN_GAP_SEC == 900, app_mod.SYNC_MIN_GAP_SEC)
-        check("周期闹钟 = 15 分钟", app_mod.SYNC_PULL_EVERY_SEC == 900, app_mod.SYNC_PULL_EVERY_SEC)
+        check("接收云端的周期闹钟 = 5 分钟", app_mod.SYNC_PULL_EVERY_SEC == 300, app_mod.SYNC_PULL_EVERY_SEC)
         pull_timer = getattr(w, "_sync_pull", None)
-        check("周期闹钟按 15 分钟挂着（%s 毫秒）" % (pull_timer.interval() if pull_timer else None),
-              pull_timer is not None and pull_timer.interval() == 900000,
+        check("接收周期按 5 分钟挂着（%s 毫秒）" % (pull_timer.interval() if pull_timer else None),
+              pull_timer is not None and pull_timer.interval() == 300000,
               pull_timer.interval() if pull_timer else None)
         check("周期闹钟连到 _sync_periodic", callable(getattr(w, "_sync_periodic", None)))
 
@@ -172,14 +172,15 @@ def main():
         w._sync_fire = lambda: fired.__setitem__("n", fired["n"] + 1)
         _hold3 = os.environ.pop("STEALTHREADER_SYNC", None)
         try:
-            w._sync_timer.stop()
+            w._sync_timer.start(900000)  # 等待本地写入的防抖不能阻止接收手机刚上传的记录
             w._sync_periodic()
+            check("周期接收会接管尚未执行的防抖轮次", not w._sync_timer.isActive())
         finally:
             w._sync_fire = real_fire
             if _hold3 is not None:
                 os.environ["STEALTHREADER_SYNC"] = _hold3
             w.sync_conf()["auto"] = True
-        check("关了「改了就自动同步」，每 15 分钟那一轮照样跑", fired["n"] == 1, fired["n"])
+        check("关了「改了就自动同步」，每 5 分钟接收那一轮照样跑", fired["n"] == 1, fired["n"])
 
         # ---- 同步回来的东西怎么落到本机：设置不落地，Cookie 要落地 ----
         # 这一轮的真要求是「电脑端的设置不用同步，cookie 要多端同步」，所以这两条必须在

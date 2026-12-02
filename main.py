@@ -296,8 +296,8 @@ def sync_state_path():
     return os.path.join(APP_DIR, "sync_state.json")
 
 
-SYNC_MIN_GAP_SEC = 15 * 60     # 自动同步最快每 15 分钟一轮（手动点"立即同步"不受限）
-SYNC_PULL_EVERY_SEC = 15 * 60  # 没人改东西也每 15 分钟问一次远端：网页端读的进度靠这个收
+SYNC_MIN_GAP_SEC = 15 * 60     # 本地改动触发的防抖；定期接收云端另用 5 分钟节拍
+SYNC_PULL_EVERY_SEC = 5 * 60   # 手机回书架后上传；电脑定期接收，没变化只读 manifest
 
 
 # 行距（字号行高的百分比）、段间距（同样以行高为基准）、页边距（逻辑像素）
@@ -4654,7 +4654,7 @@ class StealthReader(QWidget):
         self._sync_timer = QTimer(self)  # 防抖：改完等一会儿再同步
         self._sync_timer.setSingleShot(True)
         self._sync_timer.timeout.connect(self._sync_fire)
-        self._sync_pull = QTimer(self)   # 周期闹钟：没改动也每 15 分钟问一次远端
+        self._sync_pull = QTimer(self)   # 周期闹钟：没改动也每 5 分钟问一次远端
         self._sync_pull.setInterval(SYNC_PULL_EVERY_SEC * 1000)
         self._sync_pull.timeout.connect(self._sync_periodic)
         self._sync_ready = False        # 起来这一路存盘不算"改动"，别触发同步
@@ -5332,12 +5332,17 @@ class StealthReader(QWidget):
         的话，在偷瞄里滚了一屏又一屏，存档还停在缓冲区起点——重启/重新打开就"上翻"回那一行
         （实测：人在 31819 划线，存档停在 29161，差 2700 字）。这里跟着视口顶走，并延迟落盘
         （滚轮连续触发，不必每个 notch 都写一次文件）。安全文档模式下正文不是书，一个字节不记。"""
+        if getattr(self, "_sync_applying", False):
+            return
         if self._book_veiled() or not (self.is_local_mode and self.local_full_text):
             return
         if not self.displayed_is_local_page():
             return
         self.note_reading_activity()      # 滚了/翻页了 = 人在读（统计用）
-        self.config["last_local_pos"] = self.current_top_offset()
+        position = self.current_top_offset()
+        if position != self.config.get("last_local_pos"):
+            self.note_book_read(self.book_pos_key(self.local_file_path))
+        self.config["last_local_pos"] = position
         self.progress_save_timer.start()
 
     # --- 核心：基于几何坐标探测下一页起始位置 ---
@@ -5528,6 +5533,8 @@ class StealthReader(QWidget):
         不会把不是书的坐标记进书里。
         """
         # __init__ 里可能先调过一次 save_config，那时这俩属性还没建：用 getattr 兜住
+        if getattr(self, "_sync_applying", False):
+            return
         if not (getattr(self, "is_local_mode", False) and getattr(self, "local_file_path", "")):
             return
         key = self.book_pos_key(self.local_file_path)
@@ -5540,13 +5547,15 @@ class StealthReader(QWidget):
             pos = max(0, int(self.config.get("last_local_pos") or 0))
         except (TypeError, ValueError):
             pos = 0
+        changed = key in table and table[key] != pos
         if key in table:
             del table[key]            # 重新插到末尾 = 记成"最近一次读的"
         table[key] = pos
         while len(table) > 60:
             table.pop(next(iter(table)))
         self.config["local_book_positions"] = table
-        self.note_book_read(key)      # 书架「上次读」那一列
+        if changed:
+            self.note_book_read(key)  # 保存设置不能把没读过的旧位置盖成“刚读过”
 
     def open_local_path(self, file_path):
         """打开一本书：位置按**这本书自己**记的算——同一本接着读，换了书切回来也接着读。"""
@@ -5687,7 +5696,12 @@ class StealthReader(QWidget):
                 table = {}
             table[key] = int(total)
             self.config["local_book_totals"] = table
-        self.note_book_read(key)
+        # 启动时恢复旧书不代表刚读过这个位置，否则会压过手机较新的进度。
+        times = self.config.get("local_book_times")
+        if not isinstance(times, dict):
+            times = {}
+        times.setdefault(key, 0.0)
+        self.config["local_book_times"] = times
 
     def note_book_read(self, key):
         if not key:
@@ -5703,6 +5717,8 @@ class StealthReader(QWidget):
     # --- 阅读统计：心跳 → 会话 → 日账 ---
     def note_reading_activity(self):
         """有人动了（翻页 / 滚轮 / 打开书）：统计认为"人正看着"。"""
+        if getattr(self, "_sync_applying", False):
+            return
         try:
             self.stats_active_ts = time.monotonic()
         except Exception:
@@ -5867,6 +5883,8 @@ class StealthReader(QWidget):
 
     def open_local_shelf(self):
         """📚 本地书架：双击一本就接着上次读到的地方读。"""
+        if self.sync_configured():
+            self.sync_now(reason="打开书架")
         try:
             os.makedirs(self.shelf_dir(), exist_ok=True)   # 空目录也留着：往里扔书就上架
         except Exception:
@@ -11862,6 +11880,8 @@ class StealthReader(QWidget):
                         "title": os.path.splitext(os.path.basename(self.local_file_path))[0],
                         "pos": int(self.local_start_index or 0),
                         "total": len(self.local_full_text or "")}
+        if self.sync_configured():
+            self.sync_now(reason="打开阅读统计")
         old = getattr(self, "stats_dialog", None)
         if old is not None and not self._panel_alive(old):
             self._drop_dialog(old)      # 关掉后残留 / 已经删掉的旧统计窗，别攒着
@@ -12050,7 +12070,7 @@ class StealthReader(QWidget):
         return True
 
     def _sync_periodic(self):
-        """每 15 分钟一轮：没改动也要问，网页端刚推上来的进度得靠这个收进来。
+        """每 5 分钟一轮：没改动也要问，网页端刚推上来的进度得靠这个收进来。
 
         这一轮**不受「改了就自动同步」开关影响**（那个开关管的是"一改动就催一轮"的即时同步）：
         它只按固定节拍跑，一轮里远端 rev 没变就只发一个 manifest，本地没变就不会 PUT
@@ -12059,7 +12079,7 @@ class StealthReader(QWidget):
         if not self.sync_configured() or getattr(self, "_sync_applying", False):
             return
         if getattr(self, "_sync_timer", None) is not None and self._sync_timer.isActive():
-            return                      # 已经排着一轮了，别插队
+            self._sync_timer.stop()      # 本地 15 分钟写入防抖不能挡住手机进度的接收
         self._sync_fire()
 
     def _sync_fire(self):
@@ -12157,14 +12177,32 @@ class StealthReader(QWidget):
         notes = payload.get("notes") or []
         if not kinds:
             return
+        self._stash_book_pos()           # 先保住后台同步期间电脑上新读的位置
         self._sync_applying = True
         try:
             if "progress" in kinds:
                 prog = kinds["progress"] or {}
+                positions = dict(prog.get("local_book_positions") or {})
+                times = dict(prog.get("local_book_times") or {})
+                for path, pos in (self.config.get("local_book_positions") or {}).items():
+                    local_at = (self.config.get("local_book_times") or {}).get(path, 0)
+                    if path not in positions or local_at > times.get(path, 0):
+                        positions[path], times[path] = pos, local_at
+                prog = {**prog, "local_book_positions": positions, "local_book_times": times}
                 for key in ("local_book_positions", "local_book_totals",
                             "local_book_times", "local_book_hidden"):
                     if key in prog:
                         self.config[key] = prog[key]
+                path = getattr(self, "local_file_path", "")
+                key = self.book_pos_key(path) if path else ""
+                if (key in positions and getattr(self, "is_local_mode", False)
+                        and self.local_full_text and not self._book_veiled() and prog.get("_schema_ok", True)):
+                    target = min(max(0, int(positions[key])), len(self.local_full_text) - 1)
+                    self.config["last_local_pos"] = target
+                    if target != self.current_top_offset():
+                        self.repage_to(target)
+                    if self.stats_session:
+                        self.stats_session["pos"] = target
             if "annotations" in kinds:
                 fresh = kinds["annotations"]
                 if isinstance(fresh, dict):
@@ -12174,6 +12212,8 @@ class StealthReader(QWidget):
             if "stats" in kinds:
                 fresh = kinds["stats"]
                 if isinstance(fresh, dict):
+                    if SYNC_OK:
+                        fresh, _ = syncer.merge_stats(self.stats_data, fresh)
                     self.stats_data.clear()
                     self.stats_data.update(fresh)
                     self._stats_commit()
@@ -12187,6 +12227,15 @@ class StealthReader(QWidget):
                 self.save_config()
             if cookies_changed:
                 self.refresh_feed_auth()
+            shelf = getattr(self, "shelf_dialog", None)
+            if self._panel_alive(shelf):
+                shelf.refresh_from_config()
+            stats = getattr(self, "stats_dialog", None)
+            if self._panel_alive(stats):
+                if stats.book:
+                    key = stats._book_key()
+                    stats.book["pos"] = (self.config.get("local_book_positions") or {}).get(key, stats.book.get("pos", 0))
+                stats.refresh()
         except Exception as e:
             log_event("同步写回失败：%s" % e)
         finally:

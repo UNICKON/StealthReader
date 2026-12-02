@@ -552,7 +552,7 @@ def run_index():
 
         def index_fn(p):
             calls.append(p)
-            return {"schema": 1, "total": 4000,
+            return {"schema": 2, "total": 4000,
                     "sections": [{"title": "第一章", "start": 0, "level": 1},
                                  {"title": "第二章", "start": 2000, "level": 2}]}
 
@@ -572,7 +572,7 @@ def run_index():
         check("章节偏移带上去了", [s["start"] for s in payload["sections"]] == [0, 2000],
               payload.get("sections"))
         check("自动补 schema / generated_at / uid",
-              payload.get("schema") == 1 and payload.get("generated_at") and payload.get("uid") == uid,
+              payload.get("schema") == 2 and payload.get("generated_at") and payload.get("uid") == uid,
               {k: payload.get(k) for k in ("schema", "generated_at", "uid")})
 
         n = worker._sync_book_indexes({path: sha})

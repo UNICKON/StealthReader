@@ -5,10 +5,12 @@ import vm from 'node:vm'
 // Run the actual client functions with a clock and transport we can interrupt.
 const source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8')
 const part = (a, b) => source.slice(source.indexOf(a), source.indexOf(b, source.indexOf(a)))
-const storage = new Map(), timers = []
+const storage = new Map(), timers = [], events = {}
 let now = 1700000000, state = {}, calls = [], failGet = false, conflict = false, duringPut
 const context = vm.createContext({
-  console, DEVICE: 'test', ts: () => now, document: { visibilityState: 'visible' },
+  console, DEVICE: 'test', ts: () => now, document: { visibilityState: 'visible', body: {dataset: {pane:'reader-pane'}},
+    addEventListener: (name, fn) => { events[name] = fn } },
+  window: { addEventListener: (name, fn) => { events[name] = fn } },
   Date: class extends Date { static now() { return now * 1000 } },
   localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) },
   setInterval: fn => timers.push(fn),
@@ -27,7 +29,8 @@ const context = vm.createContext({
 vm.runInContext(part('const S =', '/* ── 网络') +
   part('function rowFor(', '/* ── 排版设置') +
   part('const TICK_SEC', 'async function loadStatsLine()') +
-  part('const SYNC =', "document.addEventListener('visibilitychange'"), context)
+  part('function flushProgress()', 'const SYNC =') +
+  part('const SYNC =', '/* ── 网页自己传上来的书'), context)
 const run = code => vm.runInContext(code, context)
 
 run("S.book={uid:'a',title:'A'}; S.pos=123; S.total=1000; rememberProgress()")
@@ -83,6 +86,32 @@ assert.equal(calls.length, idleCalls, 'failed periodic sync backs off instead of
 now += 300
 await run('syncPending()')
 assert.equal(state['/v1/state/progress'].books.a.pos, 500)
+let followingProgress
+run("S.book={uid:'a',title:'A'};S.pos=600;rememberProgress()")
+duringPut = () => {
+  run('S.pos=700;rememberProgress()')
+  followingProgress = run('pushProgress(true)')
+}
+await run('pushProgress()')
+await followingProgress
+assert.equal(state['/v1/state/progress'].books.a.pos, 700, 'back-to-shelf sync waits for an older upload and drains the newest position')
+let followingStats
+run("STAT.pending=[{k:'a',title:'A',start:ts()-100,end:ts()-35,sec:65,chars:500,gaps:[]}]")
+duringPut = () => {
+  run('STAT.pending=[{...STAT.pending[0],end:ts()-10,sec:90,chars:700}]')
+  followingStats = run('pushStats(false)')
+}
+await run('pushStats(false)')
+await followingStats
+assert.equal(state['/v1/state/stats'].sessions.at(-1).sec, 90, 'back-to-shelf sync drains the session created during an older upload')
+run("STAT.pending=[{k:'a',title:'A',start:ts()-200,end:ts()-100,sec:100,chars:500,gaps:[]}]")
+events.visibilitychange()
+await run('pushStats(false)')
+assert.equal(run('STAT.uid'), 'a', 'retrying pending statistics on resume must not close the newly opened reading session')
+events.pageshow({persisted:true})
+await run('pushStats(false)')
+assert.equal(run('STAT.uid'), 'a', 'returning from back-forward cache keeps recording the current book')
+run('statCommit()')
 storage.set('sr.pendingstats.v1', '[{"k":"other-tab"}]')
 run('statCommit()')
 assert.ok(storage.get('sr.pendingstats.v1').includes('other-tab'), 'an inactive tab cannot erase another saved queue')

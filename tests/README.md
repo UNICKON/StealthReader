@@ -1,5 +1,7 @@
 # 探针（社区统一流的验收）
 
+`python tests/probe_mobile_to_desktop.py` 串联真实浏览器退回书架、HTTP 上传、电脑同步引擎和主线程保存，检查最新视口、进度落盘、会话合并、启动恢复旧书及迟到结果不能覆盖新阅读。`probe_reader_interactions.py` 还检查切入预载章后字体回调不会将偏移补偿计算两次而跳到章末。
+
 `python tests/probe_continuous_chapters.py` 验证一屏跨越多个短章时的填充、快速前后滚动、缓存清理时位置连续、真实触摸与书尾进度。`probe_reader_interactions.py` 还验证预载章尺寸变化不会把尚未派发滚动事件的新手势拉回旧位置；此项已在修复前的代码上复现失败。
 
 `python tests/probe_desktop_panels.py` 使用合成数据和真实 Qt 窗口，验证长书名下统计窗口缩放、原生缩放边框/最大化、目录按视口位置高亮居中、实时跟随、重开定位及空目录边界；不读写真人书籍和配置。

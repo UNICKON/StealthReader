@@ -932,6 +932,11 @@ export class Paginator extends HTMLElement {
     }
     render() {
         if (!this.#view) return
+        if (this.continuous) {
+            this.#selectScrolledView()
+            const owner = this.#anchor?.startContainer?.ownerDocument ?? this.#anchor?.ownerDocument
+            if (owner && owner !== this.#view.document) this.#anchor = this.#getVisibleRange()
+        }
         this.#view.render(this.#beforeRender({
             vertical: this.#vertical,
             rtl: this.#rtl,
@@ -1173,6 +1178,7 @@ export class Paginator extends HTMLElement {
         return this.#scrollToPage(Math.floor(offset / this.size) + (this.#rtl ? -1 : 1), reason)
     }
     async #scrollTo(offset, reason, smooth) {
+        this.#layoutOffset = this.#viewOffset()
         offset += this.#viewOffset()
         const element = this.#container
         const { scrollProp, size } = this
@@ -1238,6 +1244,7 @@ export class Paginator extends HTMLElement {
         const range = this.#getVisibleRange()
         this.#lastVisibleRange = range
         this.#lastOffset = this.start
+        this.#layoutOffset = this.#viewOffset()
         // don't set new anchor if relocation was to scroll to anchor
         if (reason !== 'selection' && reason !== 'navigation' && reason !== 'anchor')
             this.#anchor = range
@@ -1295,6 +1302,7 @@ export class Paginator extends HTMLElement {
         if (cached) {
             this.#index = index
             this.#view = cached
+            this.#layoutOffset = this.#viewOffset()
             await this.#display({ index, anchor, select })
             return
         }
@@ -1394,6 +1402,11 @@ export class Paginator extends HTMLElement {
     lastSection() {
         const index = this.sections.findLastIndex(section => section.linear !== 'no')
         return this.goTo({ index })
+    }
+    flushLocation() {
+        if (!this.#view) return
+        this.#selectScrolledView()
+        this.#afterScroll('scroll')
     }
     getContents() {
         if (this.continuous && this.#view) return [...this.#views]

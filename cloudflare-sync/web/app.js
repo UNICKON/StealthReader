@@ -538,8 +538,18 @@ function rowFor(pos, total, old = {}) {
 // 桌面端的合并规则是 at 最新的一行赢，所以这样写和它合并出来的结果等价。
 // opt.keepalive：关页面/切后台那一下用。只发一个 PUT（GET 多半来不及），rev 用打开书时记的。
 async function pushProgress(force = false, opt = {}) {
-  if (force && S.book && !S.opening && !pendingProgress[S.book.uid]) rememberProgress()
-  if (pushProgress.busy) return false
+  if (force && S.book && !S.opening && S.dirty && !pendingProgress[S.book.uid]) rememberProgress()
+  if (pushProgress.inFlight) {
+    await pushProgress.inFlight.catch(() => false)
+    if (!Object.keys(pendingProgress).length) return true
+    return pushProgress(false, opt)
+  }
+  const task = uploadProgress(opt)
+  pushProgress.inFlight = task
+  try { return await task }
+  finally { if (pushProgress.inFlight === task) pushProgress.inFlight = null }
+}
+async function uploadProgress(opt = {}) {
   const mine = { ...pendingProgress }
   if (!Object.keys(mine).length) return false
   pushProgress.busy = true
@@ -858,14 +868,21 @@ $('#panel-backdrop').addEventListener('wheel', e => e.preventDefault(), { passiv
 
 /** 回书架：先把界面切过去，再去推网络。
  *  以前是"await 推完才切"，网一抖（401/超时/412）就什么都不发生，看着像按钮坏了。 */
-function goShelf() {
+async function goShelf() {
+  S.view?.renderer?.flushLocation?.()  // 不等 250ms 防抖，先记下最后一帧真正看到的位置
   closePanels()
   document.body.classList.remove('bare')
   try { statCommit() } catch (e) { /* 统计收不了场也不该拦着人走 */ }
   show('shelf-pane')
-  loadShelf().catch(() => {})
-  pushProgress(true).catch(() => {})
-  flushStats(false).then(loadStatsLine).catch(() => {})
+  const status = $('#shelf-sync')
+  status.hidden = false
+  status.textContent = '正在同步阅读进度与统计…'
+  const result = await Promise.allSettled([pushProgress(true), pushStats(false)])
+  const done = result.every(r => r.status === 'fulfilled')
+    && !Object.keys(pendingProgress).length && !STAT.pending.length
+  status.textContent = done ? '阅读进度与统计已同步到云端'
+    : '阅读记录已保存在本机，云端同步未完成，联网后会重试'
+  await loadShelf().catch(() => {})
 }
 
 $('#back').addEventListener('click', goShelf)
@@ -1318,8 +1335,18 @@ function applyStatDelta(days, books, row, sign) {
     推成功才从队列里删；推不上就留在本机（已落盘），下一轮或下次打开接着推——
     同样的会话身份重复推不会记两遍（合并端也按身份取并集）。 */
 async function pushStats(keepalive) {
+  if (pushStats.inFlight) {
+    await pushStats.inFlight.catch(() => false)
+    if (!STAT.pending.length) return true
+    return pushStats(keepalive)
+  }
+  const task = uploadStats(keepalive)
+  pushStats.inFlight = task
+  try { return await task }
+  finally { if (pushStats.inFlight === task) pushStats.inFlight = null }
+}
+async function uploadStats(keepalive) {
   if (!STAT.pending.length) return false
-  if (pushStats.busy) return false
   pushStats.busy = true
   const mine = STAT.pending.slice()
   try {
@@ -1410,6 +1437,10 @@ async function syncPending() {
   SYNC.failures = result.every(Boolean) ? 0 : SYNC.failures + 1
   SYNC.retryAt = SYNC.failures
     ? Date.now() + Math.min(30 * 60 * 1000, S.syncEveryMs * 2 ** (SYNC.failures - 1)) : 0
+  if (!SYNC.failures && document.body.dataset.pane === 'shelf-pane') {
+    $('#shelf-sync').textContent = '阅读进度与统计已同步到云端'
+    await loadShelf().catch(() => {})
+  }
 }
 setInterval(syncPending, S.syncEveryMs)
 
@@ -1419,7 +1450,7 @@ document.addEventListener('visibilitychange', () => {
   claimTab()
   pushProgress().catch(() => {})
   if (!STAT.uid && S.book && document.body.dataset.pane === 'reader-pane') statOpen(S.book, S.pos)
-  if (STAT.pending.length) flushStats(false).catch(() => {})
+  if (STAT.pending.length) pushStats(false).catch(() => {})
 })
 
 // 从"往返缓存"里回来（手机上切应用再回来常见）：定时器停过，重新开一场，别把中途那段算进去
@@ -1428,13 +1459,13 @@ window.addEventListener('pageshow', (e) => {
   claimTab()
   pushProgress().catch(() => {})
   if (!STAT.uid && S.book && document.body.dataset.pane === 'reader-pane') statOpen(S.book, S.pos)
-  if (STAT.pending.length) flushStats(false).catch(() => {})
+  if (STAT.pending.length) pushStats(false).catch(() => {})
 })
 window.addEventListener('pagehide', flushProgress)
 window.addEventListener('beforeunload', flushProgress)
 window.addEventListener('online', () => {
-  pushProgress().catch(() => {})
-  pushStats(false).catch(() => {})
+  SYNC.retryAt = 0
+  syncPending().catch(() => {})
 })
 
 /* ── 网页自己传上来的书：把总字数补上 ─────────────────────

@@ -63,6 +63,17 @@ def main():
         time.sleep(1)
         initial = json.loads(cdp.js(SNAPSHOT))
         assert initial['index'] == 0 and len(initial['frames']) == 2
+        cdp.js("""(async()=>{
+          const r=document.querySelector('#view').renderer;
+          const styles=r.getContents()[0].doc.head.querySelector('style:last-of-type').textContent;
+          await r.goTo({index:1,anchor:0});
+          r.setStyles(styles); // Fonts/resize can settle before the queued scroll event.
+        })()""", await_promise=True)
+        time.sleep(.3)
+        entered = json.loads(cdp.js(SNAPSHOT))
+        assert entered['index']==1 and entered['start']<2, 'entering a cached chapter must not double its offset and jump to its end'
+        cdp.js("document.querySelector('#view').renderer.goTo({index:0,anchor:0})", await_promise=True)
+        time.sleep(.2)
         cdp.js("{const r=document.querySelector('#view').renderer;r.scrollToAnchor((r.viewSize-r.size*.5)/r.viewSize)};1")
         time.sleep(.4)
         boundary = json.loads(cdp.js(SNAPSHOT))

@@ -104,7 +104,8 @@ class H(BaseHTTPRequestHandler):
 
     # ---- 小工具 ----
     def authed(self):
-        return COOKIE in (self.headers.get("Cookie") or "")
+        return (COOKIE in (self.headers.get("Cookie") or "")
+                or self.headers.get("Authorization") == "Bearer demo-token")
 
     def send(self, code, body=b"", ctype="application/json; charset=utf-8", extra=None):
         self.send_response(code)
@@ -134,6 +135,10 @@ class H(BaseHTTPRequestHandler):
             return self.js(200, {"ok": True}) if self.authed() else self.js(401, {"ok": False})
         if not self.authed():
             return self.js(401, {"ok": False})
+        if path == "/v1/manifest":
+            return self.js(200, {"ok": True, "kinds": {
+                kind: {"rev": str(len(json.dumps(doc, ensure_ascii=False).encode("utf-8")))}
+                for kind, doc in STATE.items()}})
         if path == "/v1/shelf":
             rows = (progress_doc().get("books") or {})
             books = []
@@ -153,8 +158,8 @@ class H(BaseHTTPRequestHandler):
             kind = path.rsplit("/", 1)[-1]
             if kind not in ("progress", "settings", "annotations", "stats"):
                 return self.js(404, {"ok": False})
-            doc = (progress_doc() if kind == "progress"
-                   else stats_doc() if kind == "stats" else settings_doc())
+            doc = (progress_doc() if kind == "progress" else stats_doc() if kind == "stats"
+                   else settings_doc() if kind == "settings" else STATE.get(kind) or {"v": 1, "books": {}})
             raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
             return self.send(200, raw, extra={"ETag": '"%d"' % len(raw)})
         if path.startswith("/v1/lite/"):
