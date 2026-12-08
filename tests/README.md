@@ -4,6 +4,8 @@
 
 `python tests/probe_continuous_chapters.py` 验证一屏跨越多个短章时的填充、快速前后滚动、缓存清理时位置连续、真实触摸与书尾进度。`probe_reader_interactions.py` 还验证预载章尺寸变化不会把尚未派发滚动事件的新手势拉回旧位置；此项已在修复前的代码上复现失败。
 
+`python tests/probe_peek_keys.py` 不装钩子、不弹窗口，直接喂 `WM_KEYDOWN` 给 `GlobalInputHook._on_keyboard`，钉住偷瞄（ce）里「哪些键交给书页/社区、哪些键退出、组合键不吞、面板与菜单开着时 Esc 归谁」这套规则（35 条）。
+
 `python tests/probe_desktop_panels.py` 使用合成数据和真实 Qt 窗口，验证长书名下统计窗口缩放、原生缩放边框/最大化、目录按视口位置高亮居中、实时跟随、重开定位及空目录边界；不读写真人书籍和配置。
 
 本轮新增：`node cloudflare-sync/tests/web_sync_selftest.mjs` 验证网页进度持久化、冲突重试、上传中继续阅读、会话快照和统计增量；`python tests/probe_font_weight.py` 验证桌面字重预览、取消恢复及正文字符格式。两者均不连接线上同步服务。
